@@ -1,9 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { SmartPdfImportPreview } from '../components/capture/SmartPdfImportPreview';
+import { CanonicalSchedulePreview } from '../components/capture/CanonicalSchedulePreview';
 import { BiIcon } from '../components/ui/BiIcon';
 import { useDayFlow } from '../context/DayFlowContext';
 import { useAuth } from '../hooks/useAuth';
-import { buildAuthHeaders } from '../services/aiBrainService';
 import {
   createLibraryResourceApi,
   deleteLibraryResourceApi,
@@ -19,30 +18,34 @@ import {
 import {
   ActivityCategory,
   PdfExtractedQuotation,
+  PdfImportBatchRecord,
   QuickNote,
   StudyQuotation,
 } from '../types/dayflow';
 import type {
-  PdfPageImagePayload,
-  StructuredPdfPlan,
+  CanonicalScheduleDocument,
+  CapturePipelineStage,
+  ExtractedPdfPage,
 } from '../types/pdfSchedule';
 import {
+  CanonicalImportMode,
+  mergeGeminiPlanIntoCanonical,
+} from '../utils/capture/canonicalBridge';
+import { precheckPdfFile } from '../utils/capture/captureValidator';
+import { analyzePdfInBatchesWithGemini } from '../utils/capture/geminiPdfClient';
+import {
+  extractPdfDocument,
+  type SpatialLayoutExtractionResult,
+} from '../utils/capture/layoutExtractor';
+import { interpretPdfToCanonicalSchedule } from '../utils/capture/scheduleInterpreter';
+import {
+  generateId,
   getTodayISO,
   minutesToTime24,
   parseTimeToMinutes,
 } from '../utils/dateTime';
-import {
-  evaluateSchedulePdfPlan,
-  extractAndValidateIntelligentSchedule,
-  type IntelligentScheduleEvaluation,
-} from '../utils/intelligentScheduleValidator';
 import { analyzePdfForLibrary } from '../utils/libraryPdfAnalyzer';
-import {
-  ExtractedPdfPage,
-  extractPdfPages,
-  PdfTextExtractionResult,
-  renderPdfPagesAsImages,
-} from '../utils/pdfExtractor';
+import { computeImportFingerprint } from '../utils/pdfSchemaValidator';
 import { resolveActivitiesForDate } from '../utils/recurrence';
 import { findAvailableSlots } from '../utils/scheduler';
 
@@ -56,6 +59,79 @@ const CATEGORIES: ActivityCategory[] = [
 ];
 
 type CaptureTab = 'pdf' | 'notes';
+
+const STAGE_LABELS: Record<CapturePipelineStage, string> = {
+  idle: 'Ready',
+  uploading: 'Checking PDF',
+  extracting_layout: 'Extracting pages',
+  classifying: 'Classifying document',
+  interpreting: 'Parsing schedule',
+  validating: 'Validating rules',
+  summary_config: 'Review & Configure',
+  preview_edit: 'Preview & Edit',
+  confirming: 'Importing',
+  imported: 'Imported',
+};
+
+function extractQuotesFromExtractedPages(
+  fileName: string,
+  pages: ExtractedPdfPage[]
+): PdfExtractedQuotation[] {
+  const quotes: PdfExtractedQuotation[] = [];
+  const seen = new Set<string>();
+
+  for (const page of pages) {
+    const lines = (page.text || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    for (const line of lines) {
+      const quoted = line.match(/[“"]([^”"]{24,300})[”"]/g);
+      if (quoted) {
+        for (const rawQ of quoted) {
+          const cleanQ = rawQ.replace(/^[“"]|[”"]$/g, '').trim();
+          const key = cleanQ.toLowerCase();
+          if (cleanQ.length >= 24 && !seen.has(key) && quotes.length < 20) {
+            seen.add(key);
+            quotes.push({
+              id: generateId(),
+              text: cleanQ,
+              sourceFile: fileName,
+              pageNumber: page.pageNumber,
+              category: 'Study',
+              fingerprint: computeImportFingerprint(fileName, cleanQ, null, 'quote'),
+              saved: false,
+            });
+          }
+        }
+      }
+
+      const prefixMatch =
+        /^(?:quote|quotation|key takeaway|takeaway|principle|highlight)\s*:\s*(.+)$/i.exec(
+          line
+        );
+      if (prefixMatch) {
+        const cleanQ = prefixMatch[1].trim().replace(/^[“"]|[”"]$/g, '').trim();
+        const key = cleanQ.toLowerCase();
+        if (cleanQ.length >= 16 && !seen.has(key) && quotes.length < 20) {
+          seen.add(key);
+          quotes.push({
+            id: generateId(),
+            text: cleanQ,
+            sourceFile: fileName,
+            pageNumber: page.pageNumber,
+            category: 'Study',
+            fingerprint: computeImportFingerprint(fileName, cleanQ, null, 'quote'),
+            saved: false,
+          });
+        }
+      }
+    }
+  }
+
+  return quotes;
+}
 
 function extractPdfFileFromClipboard(clipboardData: DataTransfer | null): {
   pdfFile: File | null;
@@ -94,8 +170,8 @@ export const CaptureView: React.FC = () => {
     deleteNote,
     saveQuotation,
     deleteQuotation,
-    importStructuredPdfPlan,
-    syncStructuredPdfPlan,
+    confirmCanonicalScheduleImport,
+    undoPdfImportBatch,
     setActivePage,
     openQuickActivitySheet,
     pushToast,
@@ -112,28 +188,37 @@ export const CaptureView: React.FC = () => {
   const todayISO = getTodayISO();
   const timeFormat = state.settings.timeFormat;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const cachedPlansRef = useRef<Map<string, StructuredPdfPlan>>(new Map());
+  const extractionAbortRef = useRef<AbortController | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
 
   const [activeTab, setActiveTab] = useState<CaptureTab>('pdf');
   const [isDraggingPdf, setIsDraggingPdf] = useState(false);
 
-  // Intelligent PDF extraction, validation & sync state
+  // 7-stage Capture Engine state
+  const [pipelineStage, setPipelineStage] = useState<CapturePipelineStage>('idle');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [pdfExtracting, setPdfExtracting] = useState(false);
-  const [pdfExtraction, setPdfExtraction] = useState<PdfTextExtractionResult | null>(null);
+  const [precheckWarnings, setPrecheckWarnings] = useState<string[]>([]);
+  const [pageProgress, setPageProgress] = useState<{ processed: number; total: number } | null>(
+    null
+  );
+  const [pdfExtraction, setPdfExtraction] = useState<SpatialLayoutExtractionResult | null>(null);
+  const [canonicalDoc, setCanonicalDoc] = useState<CanonicalScheduleDocument | null>(null);
   const [pdfError, setPdfError] = useState('');
-  const [structuredPlan, setStructuredPlan] = useState<StructuredPdfPlan | null>(null);
-  const [scheduleEvaluation, setScheduleEvaluation] =
-    useState<IntelligentScheduleEvaluation | null>(null);
   const [extractedQuotes, setExtractedQuotes] = useState<PdfExtractedQuotation[]>([]);
-  const [includeMultimodalSnapshots, setIncludeMultimodalSnapshots] = useState(false);
-  const [autoSyncedSummary, setAutoSyncedSummary] = useState<string | null>(null);
+  const [importingSchedule, setImportingSchedule] = useState(false);
+  const [importedBatch, setImportedBatch] = useState<PdfImportBatchRecord | null>(null);
+  const [undoingBatchId, setUndoingBatchId] = useState<string | null>(null);
 
-  // Optional Gemini server-side scan state
+  // Optional Gemini multi-batch scan state
+  const [includeMultimodalSnapshots, setIncludeMultimodalSnapshots] = useState(false);
   const [aiAnalyzing, setAiAnalyzing] = useState(false);
+  const [aiBatchProgress, setAiBatchProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
   const [aiError, setAiError] = useState('');
 
-  // Rejection -> Save to EKAGRA Library bridge state
+  // Unsupported / Scanned -> Save to EKAGRA Library bridge state
   const [savingToLibrary, setSavingToLibrary] = useState(false);
   const [savedToLibraryId, setSavedToLibraryId] = useState<string | null>(null);
   const [librarySaveError, setLibrarySaveError] = useState('');
@@ -158,249 +243,160 @@ export const CaptureView: React.FC = () => {
     }
   }, [pendingPdfPickerOpen, consumePendingPdfPickerOpen]);
 
-  const requestGeminiPlan = useCallback(
-    async (
-      extraction: PdfTextExtractionResult,
-      sourceFile: File | null,
-      forceMultimodal: boolean
-    ): Promise<StructuredPdfPlan> => {
-      const useMultimodal =
-        forceMultimodal || includeMultimodalSnapshots || extraction.isScannedOrEmpty;
-      const cacheKey = `${extraction.documentHash}::${useMultimodal ? 'mm' : 'txt'}`;
-      const clientCached = cachedPlansRef.current.get(cacheKey);
-      if (clientCached) {
-        return { ...clientCached, cached: true };
-      }
+  // Clean up running background extraction/AI tasks if user leaves view
+  useEffect(() => {
+    return () => {
+      extractionAbortRef.current?.abort();
+      aiAbortRef.current?.abort();
+    };
+  }, []);
 
-      let pageImages: PdfPageImagePayload[] = [];
-      if (useMultimodal && sourceFile) {
-        pageImages = await renderPdfPagesAsImages(sourceFile, 4);
-      }
+  const handleResetUpload = useCallback(() => {
+    extractionAbortRef.current?.abort();
+    aiAbortRef.current?.abort();
+    setPipelineStage('idle');
+    setSelectedFile(null);
+    setPrecheckWarnings([]);
+    setPageProgress(null);
+    setPdfExtraction(null);
+    setCanonicalDoc(null);
+    setPdfError('');
+    setAiError('');
+    setAiBatchProgress(null);
+    setExtractedQuotes([]);
+    setImportedBatch(null);
+    setSavedToLibraryId(null);
+    setLibrarySaveError('');
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  }, []);
 
-      if (extraction.isScannedOrEmpty && pageImages.length === 0) {
-        throw new Error('Could not render page snapshots from this scanned PDF.');
-      }
-
-      const res = await fetch('/api/pdf/analyze', {
-        method: 'POST',
-        headers: buildAuthHeaders(authCreds),
-        body: JSON.stringify({
-          fileName: extraction.fileName,
-          documentHash: extraction.documentHash,
-          referenceDate: todayISO,
-          pages: extraction.pages as ExtractedPdfPage[],
-          pageImages,
-        }),
-      });
-
-      const contentType = res.headers.get('content-type') ?? '';
-      const rawText = await res.text().catch(() => '');
-      const trimmed = rawText.trim();
-      const isHtml =
-        contentType.includes('text/html') || /^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed);
-
-      let data: (StructuredPdfPlan & { error?: string }) | null = null;
-      if (trimmed && !isHtml) {
-        try {
-          data = JSON.parse(trimmed) as StructuredPdfPlan & { error?: string };
-        } catch {
-          data = null;
-        }
-      }
-
-      if (!res.ok) {
-        throw new Error(
-          data?.error ||
-            (res.status === 503 || res.status === 502 || res.status === 504
-              ? 'AI service temporarily unavailable. Please retry in a moment.'
-              : `Gemini analysis failed (HTTP ${res.status}).`)
-        );
-      }
-
-      if (!data || isHtml) {
-        throw new Error('AI analysis received an unexpected non-JSON response. Please retry.');
-      }
-
-      cachedPlansRef.current.set(cacheKey, data);
-      return data;
-    },
-    [authCreds, includeMultimodalSnapshots, todayISO]
-  );
-
-  const maybeAutoSyncPlan = useCallback(
-    async (
-      plan: StructuredPdfPlan,
-      evaluation: IntelligentScheduleEvaluation
-    ): Promise<boolean> => {
-      if (!state.settings.autoSyncPdfSchedule || !evaluation.canAutoSync) {
-        return false;
-      }
-
-      const { commit } = await syncStructuredPdfPlan(plan);
-      if (commit.status === 'synced' && commit.persisted) {
-        const parts = [
-          commit.activitiesAdded > 0
-            ? `${commit.activitiesAdded} ${
-                commit.recurringRulesAdded > 0 ? 'recurring/scheduled' : 'scheduled'
-              } ${commit.activitiesAdded === 1 ? 'activity' : 'activities'}`
-            : null,
-          commit.notesAdded > 0
-            ? `${commit.notesAdded} roadmap ${commit.notesAdded === 1 ? 'note' : 'notes'}`
-            : null,
-          commit.tasksAdded > 0
-            ? `${commit.tasksAdded} ${commit.tasksAdded === 1 ? 'deadline' : 'deadlines'}`
-            : null,
-        ].filter(Boolean);
-        const summary =
-          parts.length > 0
-            ? `Auto-synced ${parts.join(', ')}${
-                commit.duplicatesSkipped > 0 ? ` · ${commit.duplicatesSkipped} duplicates skipped` : ''
-              }.`
-            : 'Schedule synced automatically.';
-        setAutoSyncedSummary(summary);
-        pushToast({
-          type: commit.conflictsCount > 0 ? 'warning' : 'success',
-          title: evaluation.statusMessage,
-          description: summary,
-        });
-        return true;
-      }
-
-      if (commit.status === 'duplicates_only') {
-        const dupMsg = `All entries from "${plan.fileName}" already exist in your schedule.`;
-        setAutoSyncedSummary(dupMsg);
-        pushToast({
-          type: 'info',
-          title: 'Schedule already synced',
-          description: dupMsg,
-        });
-        return true;
-      }
-
-      if (commit.status === 'error') {
-        pushToast({
-          type: 'error',
-          title: 'Auto-sync failed',
-          description: commit.error || 'Review and confirm manually below.',
-        });
-      }
-
-      return false;
-    },
-    [state.settings.autoSyncPdfSchedule, syncStructuredPdfPlan, pushToast]
-  );
+  const handleCancelExtraction = useCallback(() => {
+    extractionAbortRef.current?.abort();
+    extractionAbortRef.current = null;
+    setPipelineStage('idle');
+    setPageProgress(null);
+    setPdfError('PDF extraction was cancelled.');
+  }, []);
 
   const handleFilePicked = useCallback(
     async (file: File | null) => {
       if (!file) return;
-      if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-        setPdfError('Please select or paste a valid .pdf file.');
-        return;
-      }
 
-      const validPdfHeader = await validatePdfFileHeader(file).catch(() => false);
-      if (!validPdfHeader) {
-        setPdfError('This file does not appear to be a valid PDF document.');
-        return;
-      }
+      extractionAbortRef.current?.abort();
+      aiAbortRef.current?.abort();
 
+      setPipelineStage('uploading');
       setSelectedFile(file);
+      setPrecheckWarnings([]);
+      setPageProgress(null);
       setPdfError('');
       setAiError('');
-      setPdfExtracting(true);
+      setAiBatchProgress(null);
       setPdfExtraction(null);
-      setStructuredPlan(null);
-      setScheduleEvaluation(null);
-      setAutoSyncedSummary(null);
+      setCanonicalDoc(null);
+      setImportedBatch(null);
       setSavedToLibraryId(null);
       setLibrarySaveError('');
       setExtractedQuotes([]);
 
-      try {
-        const result = await extractPdfPages(file);
-        setPdfExtraction(result);
-        setIncludeMultimodalSnapshots(result.isScannedOrEmpty || result.hasComplexTables);
+      const precheck = await precheckPdfFile(file);
+      setPrecheckWarnings(precheck.warnings);
+      if (!precheck.ok) {
+        setPipelineStage('idle');
+        setPdfError(precheck.errorMessage || 'Invalid PDF file.');
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        return;
+      }
 
-        if (result.isScannedOrEmpty) {
-          const emptyEval: IntelligentScheduleEvaluation = {
-            accepted: false,
-            statusCode: 'rejected_unusable',
-            statusMessage: 'Study resource detected — save to Library.',
-            scheduleTypeLabel: 'Scanned or Unreadable PDF',
-            startDate: null,
-            endDate: null,
-            dateRangeProvenance: null,
-            hasInferredDates: false,
-            recurringWeekdays: [],
-            weeklyStudyMinutes: 0,
-            optionalWeeklyMinutes: 0,
-            weeklyStudyHoursLabel: '0h',
-            missingInformation: [
-              'No selectable schedule text was found in this PDF. Try Gemini Multimodal Scan or save it to EKAGRA Library.',
-            ],
-            clarificationReasons: [],
-            conflictsCount: 0,
-            conflictSummaries: [],
-            conflictMessages: [],
-            canAutoSync: false,
-          };
-          setScheduleEvaluation(emptyEval);
-          pushToast({
-            type: 'warning',
-            title: 'No readable schedule text found',
-            description: 'Try Gemini Multimodal Scan below or save this PDF to EKAGRA Library.',
-          });
-          return;
+      const controller = new AbortController();
+      extractionAbortRef.current = controller;
+
+      try {
+        setPipelineStage('extracting_layout');
+        const extraction = await extractPdfDocument(file, {
+          maxPages: 250,
+          signal: controller.signal,
+          onProgress: (processed, total) => setPageProgress({ processed, total }),
+        });
+
+        if (controller.signal.aborted) return;
+
+        setPdfExtraction(extraction);
+        setIncludeMultimodalSnapshots(
+          extraction.isScannedOrEmpty || extraction.hasComplexTables
+        );
+
+        setPipelineStage('classifying');
+        await new Promise((r) => window.setTimeout(r, 0));
+        if (controller.signal.aborted) return;
+
+        setPipelineStage('interpreting');
+        const { document } = interpretPdfToCanonicalSchedule({
+          fileName: extraction.fileName,
+          fileSize: extraction.fileSize,
+          documentHash: extraction.documentHash,
+          pages: extraction.pages,
+          totalCharacters: extraction.totalCharacters,
+          isScannedOrEmpty: extraction.isScannedOrEmpty,
+          failedPages: extraction.failedPages,
+          referenceDateISO: todayISO,
+          existingActivities: state.activities,
+        });
+
+        setPipelineStage('validating');
+        setCanonicalDoc(document);
+
+        if (
+          document.classification !== 'scanned_or_handwritten' &&
+          document.classification !== 'unsupported_document'
+        ) {
+          setExtractedQuotes(extractQuotesFromExtractedPages(extraction.fileName, extraction.pages));
         }
 
-        const { plan, evaluation } = extractAndValidateIntelligentSchedule(
-          result,
-          state.activities,
-          todayISO
-        );
-        setScheduleEvaluation(evaluation);
+        setPipelineStage('summary_config');
 
-        if (evaluation.accepted) {
-          setStructuredPlan(plan);
-          setExtractedQuotes(plan.quotations ?? []);
-          const didAutoSync = await maybeAutoSyncPlan(plan, evaluation);
-          if (!didAutoSync) {
-            pushToast({
-              type:
-                evaluation.statusCode === 'start_date_required' ||
-                evaluation.statusCode === 'conflicts_detected'
-                  ? 'warning'
-                  : 'info',
-              title: evaluation.statusMessage,
-              description:
-                evaluation.clarificationReasons[0] ??
-                evaluation.missingInformation[0] ??
-                evaluation.conflictMessages[0] ??
-                `${evaluation.scheduleTypeLabel} ready to review and confirm.`,
-            });
-          }
-        } else {
-          setStructuredPlan(null);
+        if (document.classification === 'scanned_or_handwritten') {
           pushToast({
             type: 'warning',
-            title: evaluation.statusMessage,
+            title: 'Scanned or image-only PDF detected',
             description:
-              evaluation.missingInformation[0] ??
-              'This PDF looks like study notes or reference material rather than a schedule.',
+              'Run optional Gemini Multimodal Scan below or save this PDF to EKAGRA Library.',
+          });
+        } else if (document.classification === 'unsupported_document') {
+          pushToast({
+            type: 'warning',
+            title: 'Study resource detected — not imported to calendar',
+            description:
+              document.classificationReasons[0] ??
+              'Save this document to your EKAGRA Library instead.',
+          });
+        } else {
+          pushToast({
+            type: document.validationState === 'valid' ? 'info' : 'warning',
+            title: `${document.classificationLabel} ready for review`,
+            description:
+              document.validationState === 'valid'
+                ? 'Review extracted weeks and click Confirm & Import when ready.'
+                : document.issues[0]?.message ??
+                  'Review flagged rules or start date before confirming import.',
           });
         }
       } catch (err) {
+        if (controller.signal.aborted) return;
+        setPipelineStage('idle');
         setPdfError(
           err instanceof Error
             ? err.message
             : 'Could not read this PDF file. Please verify it is not password-protected or corrupted.'
         );
       } finally {
-        setPdfExtracting(false);
+        if (extractionAbortRef.current === controller) {
+          extractionAbortRef.current = null;
+        }
         if (fileInputRef.current) fileInputRef.current.value = '';
       }
     },
-    [state.activities, todayISO, maybeAutoSyncPlan, pushToast]
+    [state.activities, todayISO, pushToast]
   );
 
   // Support clipboard paste of .pdf files when PDF tab is active; reject pasted plain text as non-PDF
@@ -454,51 +450,154 @@ export const CaptureView: React.FC = () => {
   };
 
   const handleAnalyzeWithGemini = async (forceMultimodal = false) => {
-    if (!pdfExtraction) return;
+    if (!pdfExtraction || !canonicalDoc) return;
+
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+
     setAiAnalyzing(true);
     setAiError('');
-    setAutoSyncedSummary(null);
+    setAiBatchProgress({
+      completed: 0,
+      total: Math.max(1, Math.ceil(pdfExtraction.pages.length / 5)),
+    });
 
     try {
-      const data = await requestGeminiPlan(pdfExtraction, selectedFile, forceMultimodal);
-      const evaluation = evaluateSchedulePdfPlan(data, {
-        existingActivities: state.activities,
-        referenceDateISO: todayISO,
-      });
-      setScheduleEvaluation(evaluation);
+      const useMultimodal =
+        forceMultimodal || includeMultimodalSnapshots || pdfExtraction.isScannedOrEmpty;
 
-      if (evaluation.accepted) {
-        setStructuredPlan(data);
-        setExtractedQuotes(data.quotations ?? []);
-        const didAutoSync = await maybeAutoSyncPlan(data, evaluation);
-        if (!didAutoSync) {
-          pushToast({
-            type:
-              evaluation.statusCode === 'start_date_required' ||
-              evaluation.statusCode === 'conflicts_detected'
-                ? 'warning'
-                : 'info',
-            title: evaluation.statusMessage,
-            description:
-              evaluation.clarificationReasons[0] ??
-              evaluation.missingInformation[0] ??
-              `${evaluation.scheduleTypeLabel} analyzed via Gemini AI.`,
-          });
-        }
-      } else {
-        setStructuredPlan(null);
+      const batchResp = await analyzePdfInBatchesWithGemini({
+        fileName: pdfExtraction.fileName,
+        documentHash: pdfExtraction.documentHash,
+        pages: pdfExtraction.pages,
+        globalRules: canonicalDoc.globalRules,
+        referenceDate: todayISO,
+        sourceFile: selectedFile,
+        useMultimodal,
+        authCreds,
+        batchSize: 5,
+        signal: controller.signal,
+        onProgress: (completed, total) => setAiBatchProgress({ completed, total }),
+      });
+
+      const updatedCanonical = mergeGeminiPlanIntoCanonical(
+        canonicalDoc,
+        batchResp.plan,
+        state.activities,
+        { partialCoverageWarning: batchResp.partialCoverageWarning }
+      );
+      setCanonicalDoc(updatedCanonical);
+
+      if (batchResp.plan.quotations.length > 0) {
+        setExtractedQuotes((prev) => {
+          const seen = new Set(prev.map((q) => q.text.toLowerCase()));
+          const additions = batchResp.plan.quotations.filter(
+            (q) => !seen.has(q.text.toLowerCase())
+          );
+          return [...prev, ...additions];
+        });
+      }
+
+      if (updatedCanonical.classification === 'unsupported_document') {
         pushToast({
           type: 'warning',
-          title: evaluation.statusMessage,
+          title: 'Verified as study material (not a schedule)',
+          description: 'You can save this document to your EKAGRA Library instead.',
+        });
+      } else {
+        pushToast({
+          type: batchResp.partialCoverageWarning ? 'warning' : 'success',
+          title: 'Gemini AI extraction complete',
           description:
-            evaluation.missingInformation[0] ??
-            'Gemini classified this document as study material rather than a schedule.',
+            batchResp.partialCoverageWarning ??
+            `Merged ${batchResp.completedBatches} batch(es). Review and click Confirm & Import.`,
         });
       }
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Unable to reach Gemini analysis endpoint.');
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        setAiError('Gemini AI analysis was cancelled. Local schedule extraction remains active.');
+      } else {
+        setAiError(
+          err instanceof Error ? err.message : 'Unable to reach Gemini analysis endpoint.'
+        );
+      }
     } finally {
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+      }
       setAiAnalyzing(false);
+    }
+  };
+
+  const handleConfirmCanonicalImport = useCallback(
+    async (
+      doc: CanonicalScheduleDocument,
+      mode: CanonicalImportMode,
+      existingBatch: PdfImportBatchRecord | null
+    ) => {
+      if (importingSchedule) return;
+      setImportingSchedule(true);
+      setPipelineStage('confirming');
+      try {
+        const res = await confirmCanonicalScheduleImport(doc, mode, existingBatch);
+        if (!res.ok || !res.batch) {
+          setPipelineStage('summary_config');
+          pushToast({
+            type: 'error',
+            title: 'Could not import schedule',
+            description: res.error || 'Please resolve validation issues before importing.',
+          });
+          return;
+        }
+        setImportedBatch(res.batch);
+        setPipelineStage('imported');
+        pushToast({
+          type: 'success',
+          title:
+            doc.classification === 'structured_roadmap'
+              ? 'Roadmap saved to Capture Notes'
+              : `Imported ${res.activitiesAdded} scheduled block${
+                  res.activitiesAdded === 1 ? '' : 's'
+                }`,
+          description:
+            doc.classification === 'structured_roadmap'
+              ? `"${doc.fileName}" milestones saved without altering Calendar.`
+              : `${res.batch.startDate ?? ''} to ${res.batch.endDate ?? ''} · Undo anytime from Import History.`,
+        });
+      } finally {
+        setImportingSchedule(false);
+      }
+    },
+    [importingSchedule, confirmCanonicalScheduleImport, pushToast]
+  );
+
+  const handleUndoImportBatch = async (batch: PdfImportBatchRecord) => {
+    if (undoingBatchId) return;
+    setUndoingBatchId(batch.id);
+    try {
+      const res = await undoPdfImportBatch(batch.id);
+      if (!res.ok) {
+        pushToast({
+          type: 'error',
+          title: 'Undo failed',
+          description: res.error || 'Could not revert this import batch.',
+        });
+        return;
+      }
+      if (importedBatch?.id === batch.id) {
+        setImportedBatch(null);
+        setPipelineStage(canonicalDoc ? 'summary_config' : 'idle');
+      }
+      pushToast({
+        type: 'info',
+        title: `Reverted "${batch.fileName}"`,
+        description: `Removed ${res.removedActivities} scheduled block${
+          res.removedActivities === 1 ? '' : 's'
+        }${res.removedNotes > 0 ? ` and ${res.removedNotes} note(s)` : ''}.`,
+      });
+    } finally {
+      setUndoingBatchId(null);
     }
   };
 
@@ -747,6 +846,20 @@ export const CaptureView: React.FC = () => {
     );
   }, [state.quotations, searchQuery]);
 
+  const isExtractingBusy =
+    pipelineStage === 'uploading' ||
+    pipelineStage === 'extracting_layout' ||
+    pipelineStage === 'classifying' ||
+    pipelineStage === 'interpreting' ||
+    pipelineStage === 'validating';
+
+  const isSupportedScheduleDoc =
+    canonicalDoc !== null &&
+    canonicalDoc.classification !== 'scanned_or_handwritten' &&
+    canonicalDoc.classification !== 'unsupported_document';
+
+  const recentBatches = state.importBatches ?? [];
+
   return (
     <div className="space-y-6">
       {/* Header + Clean Section Switch */}
@@ -756,7 +869,7 @@ export const CaptureView: React.FC = () => {
             Capture
           </h1>
           <p className="mt-0.5 text-xs text-[var(--df-text-muted)]">
-            Turn PDFs into scheduled blocks, or jot down notes &amp; study quotes.
+            Parse multi-page PDF schedules with full preview &amp; rule controls, or jot down notes &amp; study quotes.
           </p>
         </div>
 
@@ -788,28 +901,10 @@ export const CaptureView: React.FC = () => {
         </div>
       </div>
 
-      {/* SECTION A: PDF TO SCHEDULE */}
+      {/* SECTION A: UNIVERSAL PDF TO SCHEDULE */}
       {activeTab === 'pdf' && (
         <div className="space-y-6">
-          {/* Intelligent Schedule Import Rules Notice */}
-          <div className="flex flex-col justify-between gap-3 rounded-2xl border border-[var(--df-border)] bg-[var(--df-surface)] px-4 py-3 sm:flex-row sm:items-center">
-            <div className="flex items-start gap-2.5 text-xs">
-              <BiIcon
-                name="calendar-check"
-                className="mt-0.5 text-sm shrink-0 text-[var(--df-accent-soft-fg)]"
-              />
-              <span>
-                <span className="font-semibold text-[var(--df-text)]">
-                  Intelligent Schedule Importer
-                </span>
-                <span className="block text-[11px] text-[var(--df-text-muted)]">
-                  Supports dated schedules, daily routines, recurring weekly timetables, hybrid multi-month plans, and learning roadmaps. Lecture notes, textbooks, and question papers can be saved directly to EKAGRA Library.
-                </span>
-              </span>
-            </div>
-          </div>
-
-          {/* Upload Dropzone + Clipboard PDF Paste */}
+          {/* Upload Dropzone + Clipboard PDF Paste + Pipeline Progress */}
           <section
             tabIndex={0}
             onPaste={handleDropzonePaste}
@@ -823,7 +918,7 @@ export const CaptureView: React.FC = () => {
               setIsDraggingPdf(false);
               handleFilePicked(e.dataTransfer.files?.[0] ?? null);
             }}
-            className={`rounded-3xl border border-dashed p-6 text-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--df-accent)] ${
+            className={`rounded-2xl border border-dashed p-6 text-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--df-accent)] ${
               isDraggingPdf
                 ? 'border-[var(--df-accent)] bg-[var(--df-accent-soft)]'
                 : 'border-[var(--df-border-strong)] bg-[var(--df-surface)]'
@@ -836,154 +931,212 @@ export const CaptureView: React.FC = () => {
               onChange={(e) => handleFilePicked(e.target.files?.[0] ?? null)}
               className="hidden"
             />
-            <div className="mx-auto flex max-w-md flex-col items-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--df-accent-soft)] text-[var(--df-accent-soft-fg)]">
+            <div className="mx-auto flex max-w-lg flex-col items-center">
+              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--df-accent-soft)] text-[var(--df-accent-soft-fg)]">
                 <BiIcon name="file-earmark-text" className="text-xl" />
               </div>
               <h2 className="mt-3 font-display text-lg font-bold text-[var(--df-text)]">
-                Upload or paste a study schedule or roadmap PDF
+                Upload or paste a study schedule PDF
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-[var(--df-text-muted)]">
-                Drop, choose, or paste a <span className="font-mono">.pdf</span> timetable, weekly plan, daily routine, or roadmap. Complete schedules auto-sync; ambiguous ranges or conflicts wait for your confirmation.
+                Supports dated schedules, relative Week 1–N plans, multi-page subject grids, recurring weekday timetables, and roadmaps (up to 250 pages). Nothing enters Calendar until you click Confirm &amp; Import.
               </p>
 
-              <button
-                type="button"
-                disabled={pdfExtracting || aiAnalyzing}
-                onClick={() => fileInputRef.current?.click()}
-                className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-[var(--df-accent)] px-5 text-sm font-semibold text-[var(--df-accent-fg)] transition-transform hover:brightness-95 active:scale-[0.98] disabled:opacity-60"
-              >
-                <BiIcon name="file-earmark-arrow-up" className="text-base" />
-                {pdfExtracting
-                  ? 'Reading & Analyzing PDF...'
-                  : aiAnalyzing
-                  ? 'Analyzing schedule...'
-                  : 'Choose PDF file'}
-              </button>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={isExtractingBusy || aiAnalyzing || importingSchedule}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-[var(--df-accent)] px-5 text-xs font-semibold text-[var(--df-accent-fg)] transition-transform hover:brightness-95 active:scale-[0.98] disabled:opacity-60 whitespace-nowrap"
+                >
+                  <BiIcon name="file-earmark-arrow-up" className="text-sm" />
+                  {isExtractingBusy ? STAGE_LABELS[pipelineStage] : 'Choose PDF file'}
+                </button>
+
+                {isExtractingBusy && (
+                  <button
+                    type="button"
+                    onClick={handleCancelExtraction}
+                    className="inline-flex min-h-[42px] items-center rounded-xl border border-[var(--df-border)] bg-[var(--df-bg)] px-4 text-xs font-semibold text-[var(--df-text)] hover:border-[var(--df-border-strong)] whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+
+              {pipelineStage !== 'idle' && (
+                <p
+                  aria-live="polite"
+                  className="mt-3 font-mono text-xs tabular-nums text-[var(--df-text-muted)]"
+                >
+                  Stage: {STAGE_LABELS[pipelineStage]}
+                  {isExtractingBusy && pageProgress
+                    ? ` · Processing page ${pageProgress.processed} / ${pageProgress.total}`
+                    : ''}
+                </p>
+              )}
+
+              {precheckWarnings.length > 0 && (
+                <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">
+                  {precheckWarnings[0]}
+                </p>
+              )}
 
               {pdfError && (
-                <p role="alert" className="mt-3 text-xs font-medium text-rose-600 dark:text-rose-400">
+                <p
+                  role="alert"
+                  className="mt-3 text-xs font-medium text-rose-600 dark:text-rose-400"
+                >
                   {pdfError}
                 </p>
               )}
             </div>
           </section>
 
-          {/* REJECTED STUDY RESOURCE CARD + SAVE TO EKAGRA LIBRARY BRIDGE */}
-          {pdfExtraction && scheduleEvaluation && !scheduleEvaluation.accepted && (
-            <section
-              role="alert"
-              className="space-y-4 rounded-3xl border border-amber-300 bg-amber-50/70 p-5 sm:p-6 dark:border-amber-900/50 dark:bg-amber-950/25"
-            >
-              <div className="flex items-start gap-3">
-                <BiIcon
-                  name="book-half"
-                  className="mt-0.5 text-lg shrink-0 text-amber-700 dark:text-amber-300"
-                />
-                <div className="space-y-1.5">
-                  <p className="text-xs font-semibold text-[var(--df-text-muted)]">
-                    {pdfExtraction.fileName}
-                  </p>
-                  <h3 className="text-sm font-bold leading-relaxed text-[var(--df-text)]">
-                    {scheduleEvaluation.statusMessage}
-                  </h3>
-                  <p className="text-xs leading-relaxed text-[var(--df-text-muted)]">
-                    {scheduleEvaluation.missingInformation[0] ??
-                      'No recurring timetable, dated schedule, or learning roadmap milestones were found. Save this resource to EKAGRA Library instead.'}
-                  </p>
+          {/* SCANNED OR UNSUPPORTED DOCUMENT CARD + LIBRARY BRIDGE */}
+          {pdfExtraction &&
+            canonicalDoc &&
+            (canonicalDoc.classification === 'scanned_or_handwritten' ||
+              canonicalDoc.classification === 'unsupported_document') && (
+              <section
+                role="alert"
+                className="space-y-4 rounded-2xl border border-amber-300 bg-amber-50/70 p-5 dark:border-amber-900/50 dark:bg-amber-950/25"
+              >
+                <div className="flex items-start gap-3">
+                  <BiIcon
+                    name={
+                      canonicalDoc.classification === 'scanned_or_handwritten'
+                        ? 'file-earmark-image'
+                        : 'book-half'
+                    }
+                    className="mt-0.5 text-lg shrink-0 text-amber-700 dark:text-amber-300"
+                  />
+                  <div className="space-y-1">
+                    <p className="text-xs font-semibold text-[var(--df-text-muted)]">
+                      {canonicalDoc.fileName} · {canonicalDoc.classificationLabel}
+                    </p>
+                    <h3 className="text-sm font-bold leading-relaxed text-[var(--df-text)]">
+                      {canonicalDoc.classification === 'scanned_or_handwritten'
+                        ? 'No selectable schedule text found in this PDF'
+                        : 'Non-schedule document rejected from Calendar import'}
+                    </h3>
+                    <p className="text-xs leading-relaxed text-[var(--df-text-muted)]">
+                      {canonicalDoc.classificationReasons[0] ??
+                        'Save this document to EKAGRA Library or retry with another PDF.'}
+                    </p>
+                  </div>
                 </div>
-              </div>
 
-              <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                {selectedFile && !savedToLibraryId && (
-                  <button
-                    type="button"
-                    disabled={savingToLibrary}
-                    onClick={() => void handleSaveRejectedPdfToLibrary()}
-                    className="inline-flex min-h-[42px] items-center gap-2 rounded-2xl bg-[var(--df-accent)] px-4 text-xs font-semibold text-[var(--df-accent-fg)] transition-transform hover:brightness-95 active:scale-[0.98] disabled:opacity-60"
-                  >
-                    <BiIcon
-                      name={savingToLibrary ? 'arrow-repeat' : 'book'}
-                      spin={savingToLibrary}
-                      className="text-sm"
-                    />
-                    {savingToLibrary ? 'Saving to Library...' : 'Save to Library'}
-                  </button>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {selectedFile && !savedToLibraryId && (
+                    <button
+                      type="button"
+                      disabled={savingToLibrary}
+                      onClick={() => void handleSaveRejectedPdfToLibrary()}
+                      className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-[var(--df-accent)] px-4 text-xs font-semibold text-[var(--df-accent-fg)] disabled:opacity-60 whitespace-nowrap"
+                    >
+                      <BiIcon
+                        name={savingToLibrary ? 'arrow-repeat' : 'book'}
+                        spin={savingToLibrary}
+                        className="text-sm"
+                      />
+                      {savingToLibrary ? 'Saving to Library...' : 'Save to Library'}
+                    </button>
+                  )}
+
+                  {savedToLibraryId && (
+                    <button
+                      type="button"
+                      onClick={() => setActivePage('library')}
+                      className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-[var(--df-accent)] px-4 text-xs font-semibold text-[var(--df-accent-fg)] whitespace-nowrap"
+                    >
+                      <BiIcon name="journals" className="text-sm" />
+                      Open in Library
+                    </button>
+                  )}
+
+                  {canonicalDoc.classification === 'scanned_or_handwritten' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={aiAnalyzing}
+                        onClick={() => void handleAnalyzeWithGemini(true)}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--df-border-strong)] bg-[var(--df-surface)] px-4 text-xs font-semibold text-[var(--df-text)] hover:border-[var(--df-accent)] disabled:opacity-60 whitespace-nowrap"
+                      >
+                        <BiIcon name="stars" className="text-xs" />
+                        {aiAnalyzing
+                          ? aiBatchProgress
+                            ? `Scanning batch ${aiBatchProgress.completed}/${aiBatchProgress.total}...`
+                            : 'Scanning pages...'
+                          : 'Try Gemini Multimodal Scan'}
+                      </button>
+                      {aiAnalyzing && (
+                        <button
+                          type="button"
+                          onClick={() => aiAbortRef.current?.abort()}
+                          className="inline-flex min-h-[40px] items-center rounded-xl border border-[var(--df-border)] bg-[var(--df-surface)] px-3 text-xs font-semibold text-[var(--df-text)] whitespace-nowrap"
+                        >
+                          Cancel AI Scan
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                {canonicalDoc.classification === 'scanned_or_handwritten' && (
+                  <p className="text-[11px] text-[var(--df-text-subtle)]">
+                    Consent notice: clicking Try Gemini Multimodal Scan renders up to 6 page snapshots and sends them to the configured server Gemini API.
+                  </p>
                 )}
 
                 {savedToLibraryId && (
-                  <button
-                    type="button"
-                    onClick={() => setActivePage('library')}
-                    className="inline-flex min-h-[42px] items-center gap-2 rounded-2xl bg-[var(--df-accent)] px-4 text-xs font-semibold text-[var(--df-accent-fg)]"
-                  >
-                    <BiIcon name="journals" className="text-sm" />
-                    Open in Library
-                  </button>
+                  <p className="text-xs font-semibold text-[var(--df-accent-soft-fg)]">
+                    Saved to your EKAGRA Library bookshelf without modifying Calendar.
+                  </p>
                 )}
-
-                {(pdfExtraction.isScannedOrEmpty ||
-                  scheduleEvaluation.statusCode === 'rejected_unusable') && (
-                  <button
-                    type="button"
-                    disabled={aiAnalyzing}
-                    onClick={() => void handleAnalyzeWithGemini(true)}
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl border border-[var(--df-border-strong)] bg-[var(--df-surface)] px-4 text-xs font-semibold text-[var(--df-text)] hover:border-[var(--df-accent)] disabled:opacity-60"
-                  >
-                    <BiIcon name="stars" className="text-xs" />
-                    {aiAnalyzing ? 'Scanning pages...' : 'Try Gemini Multimodal Scan'}
-                  </button>
+                {librarySaveError && (
+                  <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                    {librarySaveError}
+                  </p>
                 )}
-              </div>
+                {aiError && (
+                  <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                    {aiError}
+                  </p>
+                )}
+              </section>
+            )}
 
-              {savedToLibraryId && (
-                <p className="text-xs font-semibold text-[var(--df-accent-soft-fg)]">
-                  Saved to your EKAGRA Library bookshelf without modifying your calendar.
-                </p>
-              )}
-              {librarySaveError && (
-                <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
-                  {librarySaveError}
-                </p>
-              )}
-              {aiError && (
-                <p className="text-xs font-medium text-rose-600 dark:text-rose-400">
-                  {aiError}
-                </p>
-              )}
-            </section>
-          )}
-
-          {/* ACCEPTED SCHEDULE PREVIEW + CONFIRMATION */}
-          {pdfExtraction && scheduleEvaluation && scheduleEvaluation.accepted && structuredPlan && (
+          {/* MULTI-STAGE CANONICAL SCHEDULE PREVIEW + RULE EDITOR + EXPLICIT CONFIRM */}
+          {pdfExtraction && canonicalDoc && isSupportedScheduleDoc && (
             <div className="space-y-6">
-              <SmartPdfImportPreview
-                plan={structuredPlan}
-                onUpdatePlan={(updater) =>
-                  setStructuredPlan((prev) => (prev ? updater(prev) : prev))
-                }
-                existingActivities={state.activities}
+              <CanonicalSchedulePreview
+                document={canonicalDoc}
+                onChangeDocument={setCanonicalDoc}
+                appState={state}
                 timeFormat={timeFormat}
-                onImport={importStructuredPdfPlan}
-                onNotify={pushToast}
+                importing={importingSchedule}
+                importedBatch={importedBatch}
+                onConfirmImport={handleConfirmCanonicalImport}
                 onOpenCalendar={() => setActivePage('calendar')}
-                autoSyncedSummary={autoSyncedSummary}
+                onResetUpload={handleResetUpload}
               />
 
-              {/* Optional Gemini Verification for Multi-Column Timetable PDFs */}
-              <section className="rounded-3xl border border-[var(--df-border)] bg-[var(--df-surface)] p-5">
+              {/* Optional Gemini AI Multi-Batch Verification */}
+              <section className="rounded-2xl border border-[var(--df-border)] bg-[var(--df-surface)] p-5">
                 <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
                   <div className="space-y-1">
                     <p className="text-xs leading-relaxed text-[var(--df-text-muted)]">
-                      Need deeper parsing for a complex multi-column table or handwritten scan? Run optional{' '}
+                      Optional AI assist: send extracted pages in chunked 5-page batches to{' '}
                       <span className="font-semibold text-[var(--df-text)]">Gemini AI</span>{' '}
-                      extraction. Deterministic validation still verifies weekdays, breaks, and date ranges.
+                      with your global rules context. Deterministic validation still verifies dates, breaks, and overlaps.
                     </p>
                     <p className="text-[11px] text-[var(--df-text-subtle)]">
-                      Free-tier AI notice: sends extracted pages from this PDF to Gemini only when you click Analyze.
+                      Consent notice: PDF content is sent to Gemini only when you explicitly click Analyze with Gemini AI.
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-3 shrink-0">
+
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                     <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--df-text)]">
                       <input
                         type="checkbox"
@@ -991,17 +1144,32 @@ export const CaptureView: React.FC = () => {
                         onChange={(e) => setIncludeMultimodalSnapshots(e.target.checked)}
                         className="h-3.5 w-3.5 rounded border-[var(--df-border-strong)] accent-[var(--df-accent)]"
                       />
-                      <span>Multimodal snapshots</span>
+                      <span>Page snapshots</span>
                     </label>
+
                     <button
                       type="button"
                       disabled={aiAnalyzing}
                       onClick={() => void handleAnalyzeWithGemini(false)}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--df-border)] bg-[var(--df-bg)] px-3.5 text-xs font-semibold text-[var(--df-text)] hover:border-[var(--df-border-strong)] disabled:opacity-60 whitespace-nowrap"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[var(--df-border)] bg-[var(--df-bg)] px-3.5 text-xs font-semibold text-[var(--df-text)] hover:border-[var(--df-border-strong)] disabled:opacity-60 whitespace-nowrap"
                     >
                       <BiIcon name="stars" className="text-xs" />
-                      {aiAnalyzing ? 'Analyzing...' : 'Analyze with Gemini AI'}
+                      {aiAnalyzing
+                        ? aiBatchProgress
+                          ? `Batch ${aiBatchProgress.completed}/${aiBatchProgress.total}...`
+                          : 'Analyzing...'
+                        : 'Analyze with Gemini AI'}
                     </button>
+
+                    {aiAnalyzing && (
+                      <button
+                        type="button"
+                        onClick={() => aiAbortRef.current?.abort()}
+                        className="inline-flex min-h-[38px] items-center rounded-xl border border-[var(--df-border)] bg-[var(--df-bg)] px-3 text-xs font-semibold text-[var(--df-text)] whitespace-nowrap"
+                      >
+                        Cancel
+                      </button>
+                    )}
                   </div>
                 </div>
                 {aiError && (
@@ -1011,28 +1179,25 @@ export const CaptureView: React.FC = () => {
                 )}
               </section>
 
-              {/* 2. Separate Quotations & Study Notes Review */}
-              <section className="rounded-3xl border border-[var(--df-border)] bg-[var(--df-surface)] p-5">
+              {/* Separate Quotations & Study Notes Review */}
+              <section className="rounded-2xl border border-[var(--df-border)] bg-[var(--df-surface)] p-5">
                 <div className="border-b border-[var(--df-border)] pb-3">
-                  <h3 className="font-display text-lg font-bold text-[var(--df-text)]">
+                  <h3 className="font-display text-base font-bold text-[var(--df-text)]">
                     Quotations &amp; study notes
                   </h3>
                   <p className="text-xs text-[var(--df-text-muted)]">
-                    Kept separate from your calendar. Save key ideas or convert one into a study block.
+                    Kept separate from Calendar. Save key ideas or turn one into a study session.
                   </p>
                 </div>
 
                 {extractedQuotes.length === 0 ? (
-                  <p className="py-6 text-center text-xs text-[var(--df-text-muted)]">
+                  <p className="py-5 text-center text-xs text-[var(--df-text-muted)]">
                     No distinct quotations or highlight notes detected in this PDF.
                   </p>
                 ) : (
-                  <div className="mt-4 space-y-3">
+                  <div className="divide-y divide-[var(--df-border)]">
                     {extractedQuotes.map((q) => (
-                      <div
-                        key={q.id}
-                        className="rounded-2xl border border-[var(--df-border)] bg-[var(--df-bg)] p-4"
-                      >
+                      <div key={q.id} className="py-3.5">
                         <textarea
                           rows={2}
                           value={q.text}
@@ -1043,10 +1208,10 @@ export const CaptureView: React.FC = () => {
                               )
                             )
                           }
-                          className="w-full resize-none rounded-lg border border-transparent bg-transparent text-sm leading-relaxed text-[var(--df-text)] focus:border-[var(--df-border-strong)] focus:bg-[var(--df-surface)] focus:p-2 focus:outline-none"
+                          className="w-full resize-none rounded-lg border border-transparent bg-transparent text-xs leading-relaxed text-[var(--df-text)] focus:border-[var(--df-border-strong)] focus:bg-[var(--df-bg)] focus:p-2 focus:outline-none"
                         />
-                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-xs text-[var(--df-text-muted)]">
+                        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] tabular-nums text-[var(--df-text-muted)]">
                             {q.sourceFile} · p. {q.pageNumber} · {q.category}
                           </span>
                           <div className="flex flex-wrap items-center gap-2">
@@ -1054,7 +1219,7 @@ export const CaptureView: React.FC = () => {
                               type="button"
                               disabled={q.saved}
                               onClick={() => handleSaveExtractedQuote(q)}
-                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--df-border)] bg-[var(--df-surface)] px-2.5 text-xs font-semibold text-[var(--df-text)] hover:border-[var(--df-border-strong)] disabled:opacity-50"
+                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--df-border)] bg-[var(--df-bg)] px-2.5 text-xs font-semibold text-[var(--df-text)] disabled:opacity-50 whitespace-nowrap"
                             >
                               <BiIcon name="quote" className="text-xs" />
                               {q.saved ? 'Saved' : 'Save quote'}
@@ -1062,7 +1227,7 @@ export const CaptureView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => handleSaveExtractedQuoteAsNote(q)}
-                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--df-border)] bg-[var(--df-surface)] px-2.5 text-xs font-semibold text-[var(--df-text)] hover:border-[var(--df-border-strong)]"
+                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--df-border)] bg-[var(--df-bg)] px-2.5 text-xs font-semibold text-[var(--df-text)] whitespace-nowrap"
                             >
                               <BiIcon name="journal-text" className="text-xs" />
                               To note
@@ -1076,7 +1241,7 @@ export const CaptureView: React.FC = () => {
                                   q.category
                                 )
                               }
-                              className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--df-accent)] px-2.5 text-xs font-semibold text-[var(--df-accent-fg)]"
+                              className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--df-accent)] px-2.5 text-xs font-semibold text-[var(--df-accent-fg)] whitespace-nowrap"
                             >
                               <BiIcon name="calendar-plus" className="text-xs" />
                               Schedule study
@@ -1090,8 +1255,53 @@ export const CaptureView: React.FC = () => {
               </section>
             </div>
           )}
+
+          {/* TRANSACTIONAL PDF IMPORT HISTORY + UNDO */}
+          {recentBatches.length > 0 && (
+            <section className="rounded-2xl border border-[var(--df-border)] bg-[var(--df-surface)] p-5">
+              <div className="border-b border-[var(--df-border)] pb-3">
+                <h3 className="font-display text-base font-bold text-[var(--df-text)]">
+                  Schedule Import History
+                </h3>
+                <p className="text-xs text-[var(--df-text-muted)]">
+                  Each confirmed PDF import creates an isolated batch you can revert cleanly without affecting other calendar blocks.
+                </p>
+              </div>
+              <ul className="divide-y divide-[var(--df-border)]">
+                {recentBatches.slice(0, 10).map((batch) => (
+                  <li
+                    key={batch.id}
+                    className="flex flex-col justify-between gap-3 py-3 sm:flex-row sm:items-center"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="truncate text-xs font-semibold text-[var(--df-text)]">
+                        {batch.fileName}
+                      </p>
+                      <p className="font-mono text-[11px] tabular-nums text-[var(--df-text-muted)]">
+                        Imported {batch.importedAt.slice(0, 10)} ·{' '}
+                        {batch.startDate && batch.endDate
+                          ? `${batch.startDate} to ${batch.endDate} · `
+                          : ''}
+                        {batch.sessionsCount} blocks · {batch.totalHours}h
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={undoingBatchId === batch.id}
+                      onClick={() => void handleUndoImportBatch(batch)}
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--df-border)] bg-[var(--df-bg)] px-3 text-xs font-semibold text-rose-600 hover:border-rose-400 disabled:opacity-50 dark:text-rose-400 whitespace-nowrap"
+                    >
+                      <BiIcon name="arrow-counterclockwise" className="text-xs" />
+                      {undoingBatchId === batch.id ? 'Reverting...' : 'Undo Import'}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
         </div>
       )}
+
 
       {/* SECTION B: QUICK NOTES & SAVED QUOTATIONS */}
       {activeTab === 'notes' && (

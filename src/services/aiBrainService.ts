@@ -140,7 +140,7 @@ export async function requestScheduleEnhancement(
       method: 'POST',
       headers: buildAuthHeaders(creds),
       body: JSON.stringify({ snapshot, forceRefresh }),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(40_000),
     });
   } catch (err) {
     const isTimeout =

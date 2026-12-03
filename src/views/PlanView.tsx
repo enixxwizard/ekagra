@@ -10,6 +10,7 @@ import {
   formatTimeDisplay,
   getActivityDurationMinutes,
   getCurrentLocalMinutes,
+  getEffectiveEndMinutes,
   getTodayISO,
   minutesToTime24,
   parseTimeToMinutes,
@@ -53,13 +54,15 @@ export const PlanView: React.FC = () => {
     const activeNow = todayActivities.find((act) => {
       if (act.status !== 'pending') return false;
       const start = parseTimeToMinutes(act.startTime);
-      const end = parseTimeToMinutes(act.endTime);
+      const end = getEffectiveEndMinutes(act.startTime, act.endTime, act.endDayOffset);
       return nowMinutes >= start && nowMinutes < end;
     });
     if (activeNow) return { activity: activeNow, mode: 'now' as const };
 
     const nextUp = todayActivities.find(
-      (act) => act.status === 'pending' && parseTimeToMinutes(act.endTime) > nowMinutes
+      (act) =>
+        act.status === 'pending' &&
+        getEffectiveEndMinutes(act.startTime, act.endTime, act.endDayOffset) > nowMinutes
     );
     if (nextUp) return { activity: nextUp, mode: 'next' as const };
 
@@ -128,7 +131,11 @@ export const PlanView: React.FC = () => {
                   {currentOrNextActivity.mode === 'now' ? 'Happening now' : 'Up next'} ·{' '}
                   <span className="font-mono tabular-nums">
                     {formatTimeDisplay(currentOrNextActivity.activity.startTime, timeFormat)} –{' '}
-                    {formatTimeDisplay(currentOrNextActivity.activity.endTime, timeFormat)}
+                    {formatTimeDisplay(currentOrNextActivity.activity.endTime, timeFormat, {
+                      isEndOfDayMidnight:
+                        currentOrNextActivity.activity.endDayOffset === 1 &&
+                        currentOrNextActivity.activity.endTime === '00:00',
+                    })}
                   </span>
                 </p>
                 <h2 className="truncate font-display text-2xl font-bold text-[var(--df-text)]">
@@ -211,7 +218,11 @@ export const PlanView: React.FC = () => {
               {upcomingActivities.map((act) => {
                 const isDone = act.status === 'completed';
                 const isSkipped = act.status === 'skipped';
-                const duration = getActivityDurationMinutes(act.startTime, act.endTime);
+                const duration = getActivityDurationMinutes(
+                  act.startTime,
+                  act.endTime,
+                  act.endDayOffset
+                );
                 const token = ACTIVITY_COLORS[act.color] ?? ACTIVITY_COLORS.emerald;
 
                 return (

@@ -9,6 +9,7 @@ import {
 } from '../types/dayflow';
 import {
   getActivityDurationMinutes,
+  getEffectiveEndMinutes,
   getTodayISO,
   minutesToTime24,
   parseTimeToMinutes,
@@ -30,12 +31,12 @@ export function detectConflicts(activities: ResolvedActivity[]): ActivityConflic
   for (let i = 0; i < active.length; i++) {
     const a = active[i];
     const aStart = parseTimeToMinutes(a.startTime);
-    const aEnd = parseTimeToMinutes(a.endTime);
+    const aEnd = getEffectiveEndMinutes(a.startTime, a.endTime, a.endDayOffset);
 
     for (let j = i + 1; j < active.length; j++) {
       const b = active[j];
       const bStart = parseTimeToMinutes(b.startTime);
-      const bEnd = parseTimeToMinutes(b.endTime);
+      const bEnd = getEffectiveEndMinutes(b.startTime, b.endTime, b.endDayOffset);
 
       const overlapStart = Math.max(aStart, bStart);
       const overlapEnd = Math.min(aEnd, bEnd);
@@ -58,7 +59,10 @@ export function computeTimelineLayout(activities: ResolvedActivity[]): Positione
   const sorted = [...activities].sort((a, b) => {
     const diff = parseTimeToMinutes(a.startTime) - parseTimeToMinutes(b.startTime);
     if (diff !== 0) return diff;
-    return parseTimeToMinutes(b.endTime) - parseTimeToMinutes(a.endTime);
+    return (
+      getEffectiveEndMinutes(b.startTime, b.endTime, b.endDayOffset) -
+      getEffectiveEndMinutes(a.startTime, a.endTime, a.endDayOffset)
+    );
   });
 
   const conflictSet = new Set<string>();
@@ -75,7 +79,7 @@ export function computeTimelineLayout(activities: ResolvedActivity[]): Positione
 
   for (const act of sorted) {
     const start = parseTimeToMinutes(act.startTime);
-    const end = parseTimeToMinutes(act.endTime);
+    const end = getEffectiveEndMinutes(act.startTime, act.endTime, act.endDayOffset);
     if (currentCluster.length === 0 || start < clusterEnd) {
       currentCluster.push(act);
       clusterEnd = Math.max(clusterEnd, end);
@@ -97,7 +101,7 @@ export function computeTimelineLayout(activities: ResolvedActivity[]): Positione
 
     for (const act of cluster) {
       const start = parseTimeToMinutes(act.startTime);
-      const end = parseTimeToMinutes(act.endTime);
+      const end = getEffectiveEndMinutes(act.startTime, act.endTime, act.endDayOffset);
 
       let placedCol = -1;
       for (let c = 0; c < columnsEnd.length; c++) {
@@ -142,7 +146,7 @@ export function findAvailableSlots(
     .filter((a) => a.status !== 'skipped')
     .map((a) => ({
       start: Math.max(windowStart, parseTimeToMinutes(a.startTime)),
-      end: Math.min(windowEnd, parseTimeToMinutes(a.endTime)),
+      end: Math.min(windowEnd, getEffectiveEndMinutes(a.startTime, a.endTime, a.endDayOffset)),
     }))
     .filter((interval) => interval.end > interval.start)
     .sort((a, b) => a.start - b.start);
@@ -196,9 +200,9 @@ export function detectBreakSuggestions(activities: ResolvedActivity[]): BreakSug
     const current = eligible[i];
     const next = eligible[i + 1];
     const curStart = parseTimeToMinutes(current.startTime);
-    const curEnd = parseTimeToMinutes(current.endTime);
+    const curEnd = getEffectiveEndMinutes(current.startTime, current.endTime, current.endDayOffset);
     const nextStart = parseTimeToMinutes(next.startTime);
-    const nextEnd = parseTimeToMinutes(next.endTime);
+    const nextEnd = getEffectiveEndMinutes(next.startTime, next.endTime, next.endDayOffset);
 
     const gap = nextStart - curEnd;
     const combinedWork = curEnd - curStart + (nextEnd - nextStart);
@@ -224,7 +228,7 @@ export function analyzeDayLoad(
 ): DayLoadAnalysis {
   const active = activities.filter((a) => a.status !== 'skipped');
   const plannedMinutes = active.reduce(
-    (sum, a) => sum + getActivityDurationMinutes(a.startTime, a.endTime),
+    (sum, a) => sum + getActivityDurationMinutes(a.startTime, a.endTime, a.endDayOffset),
     0
   );
   const capacityMinutes = Math.max(60, dailyCapacityHours * 60);

@@ -23,6 +23,7 @@ import {
   formatHoursDecimal,
   formatTimeDisplay,
   getCurrentLocalMinutes,
+  getEffectiveEndMinutes,
   getTodayISO,
   getWeekDateStrings,
   minutesToTime24,
@@ -41,7 +42,7 @@ import {
 type CalendarMode = 'day' | 'week' | 'month';
 
 const START_HOUR = 5;
-const END_HOUR = 23;
+const END_HOUR = 24;
 const HOUR_HEIGHT = 60;
 const SNAP_MINUTES = 15;
 
@@ -517,7 +518,11 @@ export const CalendarView: React.FC = () => {
                         : parseTimeToMinutes(activity.startTime);
                       const endMin = isDraggingThis
                         ? dragSession.previewEndMin
-                        : parseTimeToMinutes(activity.endTime);
+                        : getEffectiveEndMinutes(
+                            activity.startTime,
+                            activity.endTime,
+                            activity.endDayOffset
+                          );
 
                       const clampedStart = Math.max(START_HOUR * 60, startMin);
                       const clampedEnd = Math.min(END_HOUR * 60, Math.max(clampedStart + 15, endMin));
@@ -577,7 +582,9 @@ export const CalendarView: React.FC = () => {
                               </div>
                               <p className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-[var(--df-text-muted)]">
                                 {formatTimeDisplay(minutesToTime24(startMin), timeFormat)} –{' '}
-                                {formatTimeDisplay(minutesToTime24(endMin), timeFormat)}
+                                {endMin >= 24 * 60
+                                  ? formatTimeDisplay('00:00', timeFormat, { isEndOfDayMidnight: true })
+                                  : formatTimeDisplay(minutesToTime24(endMin), timeFormat)}
                               </p>
                             </div>
 

@@ -5,6 +5,12 @@ import type {
   EkuResourceLanguageNotice,
   EkuResourceType,
 } from '../src/types/eku';
+import {
+  getTavilySecretDiagnostics,
+  recordTavilyFailure,
+  recordTavilySuccess,
+} from './ai/config';
+import { classifyTavilyHttpError } from './ai/errorClassifier';
 import { getGeminiClient, searchStudyResourcesWithGeminiGrounding } from './aiBrain';
 import { isBlockedIpAddress } from './libraryStore';
 
@@ -280,29 +286,41 @@ async function searchTavily(
   query: string,
   apiKey: string
 ): Promise<Array<{ title: string; url: string; snippet: string }>> {
-  const res = await fetch('https://api.tavily.com/search', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      api_key: apiKey,
-      query,
-      search_depth: 'basic',
-      max_results: 6,
-      include_answer: false,
-    }),
-    signal: AbortSignal.timeout(7000),
-  });
-  if (!res.ok) return [];
-  const data = (await res.json()) as {
-    results?: Array<{ title?: string; url?: string; content?: string }>;
-  };
-  return (data.results ?? [])
-    .filter((r) => typeof r.title === 'string' && typeof r.url === 'string')
-    .map((r) => ({
-      title: String(r.title).trim(),
-      url: String(r.url).trim(),
-      snippet: typeof r.content === 'string' ? r.content.trim().slice(0, 220) : '',
-    }));
+  try {
+    const res = await fetch('https://api.tavily.com/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: apiKey,
+        query,
+        search_depth: 'basic',
+        max_results: 6,
+        include_answer: false,
+      }),
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      const classified = classifyTavilyHttpError(res.status, errBody);
+      recordTavilyFailure(classified.category, classified.message);
+      return [];
+    }
+    recordTavilySuccess();
+    const data = (await res.json()) as {
+      results?: Array<{ title?: string; url?: string; content?: string }>;
+    };
+    return (data.results ?? [])
+      .filter((r) => typeof r.title === 'string' && typeof r.url === 'string')
+      .map((r) => ({
+        title: String(r.title).trim(),
+        url: String(r.url).trim(),
+        snippet: typeof r.content === 'string' ? r.content.trim().slice(0, 220) : '',
+      }));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network error calling Tavily API.';
+    recordTavilyFailure('network_error', msg);
+    return [];
+  }
 }
 
 async function searchBrave(
@@ -465,12 +483,13 @@ export interface ResourceSearchToolResult {
 }
 
 export function getSearchApiConfig() {
-  const tavilyKey = (process.env.TAVILY_API_KEY || '').trim();
+  const tavilyDiag = getTavilySecretDiagnostics();
   const braveKey = (process.env.BRAVE_SEARCH_API_KEY || '').trim();
   const youtubeKey = (process.env.YOUTUBE_API_KEY || '').trim();
   const geminiSearchAvailable = Boolean(getGeminiClient());
   return {
-    tavilyKey: tavilyKey && tavilyKey !== 'MY_TAVILY_API_KEY' ? tavilyKey : '',
+    tavilyKey: tavilyDiag.apiKey,
+    tavilyMisnamedViteKey: tavilyDiag.misnamedViteKey,
     braveKey: braveKey && braveKey !== 'MY_BRAVE_SEARCH_API_KEY' ? braveKey : '',
     youtubeKey: youtubeKey && youtubeKey !== 'MY_YOUTUBE_API_KEY' ? youtubeKey : '',
     geminiSearchAvailable,

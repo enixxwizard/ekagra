@@ -182,9 +182,24 @@ export function minutesToHHMM(totalMinutes: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+export function getTimeRangeDurationMinutes(
+  startTime: string,
+  endTime: string,
+  endDayOffset: 0 | 1 = 0
+): number {
+  const sMin = timeToMinutes(startTime);
+  const eMin = timeToMinutes(endTime);
+  if (sMin < 0 || eMin < 0) return 0;
+  if (endDayOffset === 1 || (eMin <= sMin && endTime === '00:00' && sMin > 0)) {
+    return 24 * 60 + eMin - sMin;
+  }
+  return Math.max(0, eMin - sMin);
+}
+
 export function sanitizeTime24(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
+  if (/^24:00$/.test(trimmed)) return '00:00';
   const match24 = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(trimmed);
   if (match24) {
     return `${match24[1].padStart(2, '0')}:${match24[2]}`;
@@ -203,14 +218,21 @@ export function sanitizeTime24(raw: unknown): string | null {
 }
 
 /**
- * Parses timetable time ranges like "9:00–10:30", "12:45-1:15", "1:15 - 2:45 PM", "15:00 to 16:00".
- * Supports daytime timetable wrap-around where 1:15 following 12:45 (without AM/PM) means 13:15.
+ * Parses timetable time ranges like "9:00–10:30", "12:45-1:15", "9 PM–12 AM", "21:00–00:00", "21:00–24:00".
+ * Supports daytime timetable wrap-around AND midnight-crossing end times (endDayOffset = 1).
  */
 export function parseTimeRangeString(
   raw: string,
   previousEndMinutes?: number
-): { startTime: string; endTime: string; inferredAfternoon: boolean } | null {
-  // Strip calendar date patterns (YYYY-MM-DD, DD-MM-YYYY, MM/DD/YYYY) so "2026-12-02" never matches "12-02" as a time range
+): {
+  startTime: string;
+  endTime: string;
+  endDayOffset: 0 | 1;
+  durationMinutes: number;
+  inferredAfternoon: boolean;
+  ambiguousMeridiem: boolean;
+} | null {
+  // Strip calendar date patterns (YYYY-MM-DD, DD-MM-YYYY, MM/DD/YYYY) so "2026-12-02" never matches "12-02"
   const cleanedRaw = raw
     .replace(/\b20\d{2}-\d{1,2}-\d{1,2}\b/g, ' ')
     .replace(/\b\d{1,2}-\d{1,2}-20\d{2}\b/g, ' ')
@@ -230,9 +252,10 @@ export function parseTimeRangeString(
   const endM = match[5] ? Number(match[5]) : 0;
   const endMeridiem = match[6]?.toLowerCase();
 
-  if (startH > 23 || endH > 23) return null;
+  if (startH > 23 || endH > 24 || (endH === 24 && endM !== 0)) return null;
 
   let inferredAfternoon = false;
+  let ambiguousMeridiem = false;
 
   if (startMeridiem) {
     if (startH < 1 || startH > 12) return null;
@@ -245,7 +268,6 @@ export function parseTimeRangeString(
     if (endMeridiem === 'pm' && endH !== 12) endH += 12;
     if (endMeridiem === 'am' && endH === 12) endH = 0;
     if (!startMeridiem && startH >= 1 && startH <= 12) {
-      // If start wasn't tagged AM/PM, infer matching meridiem unless end < start (e.g., 11:30 - 1:00 PM)
       const candidateSame =
         endMeridiem === 'pm' && startH !== 12 ? startH + 12 : endMeridiem === 'am' && startH === 12 ? 0 : startH;
       if (candidateSame * 60 + startM < endH * 60 + endM) {
@@ -257,20 +279,28 @@ export function parseTimeRangeString(
   // Handle timetables without AM/PM where noon transitions to 1:00..7:59
   if (!startMeridiem && !endMeridiem) {
     const startMinRaw = startH * 60 + startM;
-    const endMinRaw = endH * 60 + endM;
 
-    if (
-      startH >= 1 &&
-      startH <= 6 &&
-      (previousEndMinutes === undefined || previousEndMinutes >= 12 * 60 || startMinRaw < previousEndMinutes)
-    ) {
-      startH += 12;
-      inferredAfternoon = true;
-    }
+    // Explicit 24-hour end (e.g. 21:00 - 24:00 or 21:00 - 00:00)
+    if (startH >= 13 && (endH === 24 || (endH === 0 && endM === 0))) {
+      endH = 24;
+    } else {
+      if (
+        startH >= 1 &&
+        startH <= 6 &&
+        (previousEndMinutes === undefined || previousEndMinutes >= 12 * 60 || startMinRaw < previousEndMinutes)
+      ) {
+        startH += 12;
+        inferredAfternoon = true;
+      }
 
-    if (endH >= 1 && endH <= 7 && (endH * 60 + endM <= startH * 60 + startM || startH >= 12)) {
-      endH += 12;
-      inferredAfternoon = true;
+      if (endH >= 1 && endH <= 7 && (endH * 60 + endM <= startH * 60 + startM || startH >= 12)) {
+        endH += 12;
+        inferredAfternoon = true;
+      }
+
+      if (startH >= 1 && startH <= 11 && endH >= 1 && endH <= 11 && previousEndMinutes === undefined && !match[2] && !match[5]) {
+        ambiguousMeridiem = true;
+      }
     }
   } else if (!endMeridiem && startH >= 12 && endH >= 1 && endH <= 11) {
     endH += 12;
@@ -278,16 +308,44 @@ export function parseTimeRangeString(
   }
 
   const startMinutes = startH * 60 + startM;
-  const endMinutes = endH * 60 + endM;
+  let endMinutes = endH * 60 + endM;
+  let endDayOffset: 0 | 1 = 0;
 
-  if (endMinutes <= startMinutes || endMinutes - startMinutes > 12 * 60) {
+  // Handle genuine midnight crossings:
+  // 1) Explicit "12 AM" / "00:00" / "24:00" end after an afternoon/evening start (e.g. "9 PM–12 AM", "21:00–00:00")
+  if (
+    (endMinutes === 0 || endMinutes === 24 * 60) &&
+    startMinutes > 0 &&
+    (endMeridiem === 'am' || endH === 24 || startH >= 12)
+  ) {
+    endMinutes = 24 * 60;
+    endDayOffset = 1;
+  } else if (
+    // 2) Explicit late evening start crossing past midnight (e.g. "10 PM–1 AM", "22:00–01:00")
+    endMinutes < startMinutes &&
+    startMinutes >= 18 * 60 &&
+    endMinutes <= 5 * 60 &&
+    (Boolean(startMeridiem && endMeridiem) || startH >= 18)
+  ) {
+    endMinutes = 24 * 60 + endMinutes;
+    endDayOffset = 1;
+  }
+
+  const durationMinutes = endMinutes - startMinutes;
+  if (durationMinutes <= 0 || durationMinutes > 14 * 60) {
     return null;
   }
 
+  const normalizedEndH = Math.floor((endMinutes % (24 * 60)) / 60);
+  const normalizedEndM = endMinutes % 60;
+
   return {
     startTime: minutesToHHMM(startMinutes),
-    endTime: minutesToHHMM(endMinutes),
+    endTime: `${String(normalizedEndH).padStart(2, '0')}:${String(normalizedEndM).padStart(2, '0')}`,
+    endDayOffset,
+    durationMinutes,
     inferredAfternoon,
+    ambiguousMeridiem,
   };
 }
 
@@ -664,7 +722,14 @@ export function validateAndAuditStructuredPlan(
         }
       }
 
-      if (!startTime || !endTime || timeToMinutes(endTime) <= timeToMinutes(startTime)) {
+      const weeklyEndOffset: 0 | 1 =
+        obj.endDayOffset === 1 || (startTime && endTime && endTime === '00:00' && timeToMinutes(startTime) > 0)
+          ? 1
+          : 0;
+      const weeklyDuration =
+        startTime && endTime ? getTimeRangeDurationMinutes(startTime, endTime, weeklyEndOffset) : 0;
+
+      if (!startTime || !endTime || weeklyDuration <= 0) {
         warnings.push({
           id: `warn-invalid-time-${idx}`,
           severity: 'warning',
@@ -762,6 +827,7 @@ export function validateAndAuditStructuredPlan(
           weekday,
           startTime,
           endTime,
+          ...(weeklyEndOffset ? { endDayOffset: 1 as const } : {}),
           recurrenceRule: {
             frequency: 'weekly',
             daysOfWeek: [weekday],
@@ -794,7 +860,8 @@ export function validateAndAuditStructuredPlan(
       for (let i = 0; i < sorted.length - 1; i++) {
         const a = sorted[i];
         const b = sorted[i + 1];
-        if (timeToMinutes(a.endTime) > timeToMinutes(b.startTime)) {
+        const aEnd = timeToMinutes(a.startTime) + getTimeRangeDurationMinutes(a.startTime, a.endTime, a.endDayOffset ?? 0);
+        if (aEnd > timeToMinutes(b.startTime)) {
           warnings.push({
             id: `warn-wk-overlap-${weekday}-${i}`,
             severity: 'warning',
@@ -816,10 +883,16 @@ export function validateAndAuditStructuredPlan(
 
       const startTime = sanitizeTime24(obj.startTime);
       const endTime = sanitizeTime24(obj.endTime);
+      const dailyEndOffset: 0 | 1 =
+        obj.endDayOffset === 1 || (startTime && endTime && endTime === '00:00' && timeToMinutes(startTime) > 0)
+          ? 1
+          : 0;
+      const dailyDuration =
+        startTime && endTime ? getTimeRangeDurationMinutes(startTime, endTime, dailyEndOffset) : 0;
       const sourcePage =
         typeof obj.sourcePage === 'number' && obj.sourcePage >= 1 ? Math.floor(obj.sourcePage) : 1;
 
-      if (!startTime || !endTime || timeToMinutes(endTime) <= timeToMinutes(startTime)) {
+      if (!startTime || !endTime || dailyDuration <= 0) {
         warnings.push({
           id: `warn-daily-missing-time-${idx}`,
           severity: 'warning',
@@ -859,6 +932,7 @@ export function validateAndAuditStructuredPlan(
         dateProvenance,
         startTime,
         endTime,
+        ...(dailyEndOffset ? { endDayOffset: 1 as const } : {}),
         timeProvenance: sanitizeProvenance(obj.timeProvenance, 'explicit'),
         category: sanitizeCategory(obj.category),
         priority: isOptional ? 'low' : sanitizePriority(obj.priority),

@@ -5,6 +5,7 @@ import {
   DayFlowState,
   FocusSession,
   HabitItem,
+  PdfImportBatchRecord,
   QuickNote,
   ScheduleActivity,
   StudyQuotation,
@@ -86,6 +87,7 @@ export function createEmptyState(settingsOverride?: Partial<AppSettings>): DayFl
     notes: [],
     quotations: [],
     importedFingerprints: [],
+    importBatches: [],
     settings,
   };
 }
@@ -572,6 +574,8 @@ function validateAndSanitizeState(raw: unknown): DayFlowState {
         : { frequency: 'none', endDate: null },
       excludedDates: Array.isArray(a.excludedDates) ? a.excludedDates : [],
       occurrenceOverrides: isObject(a.occurrenceOverrides) ? a.occurrenceOverrides : {},
+      ...(a.endDayOffset === 1 ? { endDayOffset: 1 as const } : {}),
+      ...(typeof a.importBatchId === 'string' ? { importBatchId: a.importBatchId } : {}),
       createdAt: typeof a.createdAt === 'string' ? a.createdAt : new Date().toISOString(),
       updatedAt: typeof a.updatedAt === 'string' ? a.updatedAt : new Date().toISOString(),
     }));
@@ -634,6 +638,40 @@ function validateAndSanitizeState(raw: unknown): DayFlowState {
 
   const validFingerprints: string[] = Array.isArray(raw.importedFingerprints)
     ? raw.importedFingerprints.filter((f): f is string => typeof f === 'string')
+    : [];
+
+  const validImportBatches: PdfImportBatchRecord[] = Array.isArray(raw.importBatches)
+    ? raw.importBatches
+        .filter(
+          (b): b is PdfImportBatchRecord =>
+            isObject(b) && typeof b.id === 'string' && typeof b.fileName === 'string'
+        )
+        .map((b) => ({
+          id: b.id,
+          fileName: b.fileName,
+          documentHash: typeof b.documentHash === 'string' ? b.documentHash : '',
+          scheduleType: typeof b.scheduleType === 'string' ? b.scheduleType : 'Study Schedule',
+          importedAt: typeof b.importedAt === 'string' ? b.importedAt : new Date().toISOString(),
+          startDate: typeof b.startDate === 'string' ? b.startDate : null,
+          endDate: typeof b.endDate === 'string' ? b.endDate : null,
+          sessionsCount: typeof b.sessionsCount === 'number' ? b.sessionsCount : 0,
+          weeksCount: typeof b.weeksCount === 'number' ? b.weeksCount : 0,
+          totalHours: typeof b.totalHours === 'number' ? b.totalHours : 0,
+          activityIds: Array.isArray(b.activityIds)
+            ? b.activityIds.filter((id): id is string => typeof id === 'string')
+            : [],
+          taskIds: Array.isArray(b.taskIds)
+            ? b.taskIds.filter((id): id is string => typeof id === 'string')
+            : [],
+          noteIds: Array.isArray(b.noteIds)
+            ? b.noteIds.filter((id): id is string => typeof id === 'string')
+            : [],
+          fingerprints: Array.isArray(b.fingerprints)
+            ? b.fingerprints.filter((fp): fp is string => typeof fp === 'string')
+            : [],
+          mode:
+            b.mode === 'replace' || b.mode === 'copy' || b.mode === 'merge' ? b.mode : 'new',
+        }))
     : [];
 
   const rawSettings = raw.settings as Partial<AppSettings>;
@@ -714,6 +752,7 @@ function validateAndSanitizeState(raw: unknown): DayFlowState {
     notes: validNotes,
     quotations: validQuotations,
     importedFingerprints: validFingerprints,
+    importBatches: validImportBatches,
     settings,
   };
 }
@@ -732,6 +771,7 @@ function buildWorkspaceBundle(state: DayFlowState) {
     settings: state.settings,
     activeTimer: state.activeTimer,
     importedFingerprints: state.importedFingerprints,
+    importBatches: state.importBatches ?? [],
     updatedAt: new Date().toISOString(),
   };
 
@@ -774,6 +814,7 @@ async function readWorkspaceStateFromIdb(): Promise<DayFlowState | null> {
     settings: meta.settings,
     activeTimer: meta.activeTimer,
     importedFingerprints: meta.importedFingerprints,
+    importBatches: meta.importBatches ?? [],
     activities,
     tasks,
     habits,

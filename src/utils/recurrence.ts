@@ -7,7 +7,7 @@ import {
 } from '../types/dayflow';
 import type { PdfBreakPeriodItem, PdfWeeklyPlanItem } from '../types/pdfSchedule';
 import { CATEGORY_DEFAULT_COLORS } from './colors';
-import { generateId, parseTimeToMinutes } from './dateTime';
+import { generateId, getEffectiveEndMinutes, parseTimeToMinutes } from './dateTime';
 
 export function occursOnDate(activity: ScheduleActivity, targetDateISO: string): boolean {
   if (activity.excludedDates?.includes(targetDateISO)) {
@@ -80,6 +80,9 @@ export function resolveActivitiesForDate(
       ? [act.description, phaseOverride.description].filter(Boolean).join(' · ')
       : act.description;
 
+    const resolvedEndOffset =
+      act.endDayOffset ?? (act.endTime === '00:00' && act.startTime > '00:00' ? 1 : 0);
+
     resolved.push({
       instanceId: `${act.id}::${targetDateISO}`,
       activityId: act.id,
@@ -88,6 +91,7 @@ export function resolveActivitiesForDate(
       description: override?.description ?? baseDescWithPhase,
       startTime: override?.startTime ?? act.startTime,
       endTime: override?.endTime ?? act.endTime,
+      ...(resolvedEndOffset ? { endDayOffset: 1 as const } : {}),
       category: override?.category ?? act.category,
       color: override?.color ?? act.color,
       priority: override?.priority ?? act.priority,
@@ -97,13 +101,17 @@ export function resolveActivitiesForDate(
       recurrence: act.recurrence,
       hasOverride: Boolean(override),
       isOptional: act.isOptional ?? false,
+      ...(act.importBatchId ? { importBatchId: act.importBatchId } : {}),
     });
   }
 
   return resolved.sort((a, b) => {
     const startDiff = parseTimeToMinutes(a.startTime) - parseTimeToMinutes(b.startTime);
     if (startDiff !== 0) return startDiff;
-    return parseTimeToMinutes(a.endTime) - parseTimeToMinutes(b.endTime);
+    return (
+      getEffectiveEndMinutes(a.startTime, a.endTime, a.endDayOffset) -
+      getEffectiveEndMinutes(b.startTime, b.endTime, b.endDayOffset)
+    );
   });
 }
 
@@ -206,6 +214,7 @@ export function groupWeeklyPlansIntoScheduleActivities(
     title: string;
     startTime: string;
     endTime: string;
+    endDayOffset: 0 | 1;
     category: ActivityCategory;
     priority: ScheduleActivity['priority'];
     isBreak: boolean;
@@ -222,10 +231,12 @@ export function groupWeeklyPlansIntoScheduleActivities(
 
   for (const item of weeklyPlans) {
     if (!item.included || !allowedDaySet.has(item.weekday)) continue;
+    const itemOffset: 0 | 1 =
+      item.endDayOffset ?? (item.endTime === '00:00' && item.startTime > '00:00' ? 1 : 0);
     const moSig = item.monthlyOverrides?.length
       ? item.monthlyOverrides.map((m) => `${m.year}-${m.month}:${m.title ?? m.focusTopic ?? ''}`).join('|')
       : '';
-    const key = `study::${item.title.trim().toLowerCase()}::${item.startTime}::${item.endTime}::${item.category}::${item.optional ? 'opt' : 'req'}::${moSig}`;
+    const key = `study::${item.title.trim().toLowerCase()}::${item.startTime}::${item.endTime}::${itemOffset}::${item.category}::${item.optional ? 'opt' : 'req'}::${moSig}`;
     const existing = buckets.get(key);
     if (existing) {
       existing.days.add(item.weekday);
@@ -235,6 +246,7 @@ export function groupWeeklyPlansIntoScheduleActivities(
         title: item.title.trim(),
         startTime: item.startTime,
         endTime: item.endTime,
+        endDayOffset: itemOffset,
         category: item.category,
         priority: item.priority,
         isBreak: false,
@@ -270,6 +282,7 @@ export function groupWeeklyPlansIntoScheduleActivities(
           title: brk.title.trim(),
           startTime: brk.startTime,
           endTime: brk.endTime,
+          endDayOffset: brk.endDayOffset ?? 0,
           category: 'Health',
           priority: 'low',
           isBreak: true,
@@ -320,6 +333,7 @@ export function groupWeeklyPlansIntoScheduleActivities(
       date: alignedStartDate,
       startTime: bucket.startTime,
       endTime: bucket.endTime,
+      ...(bucket.endDayOffset ? { endDayOffset: 1 as const } : {}),
       category: bucket.category,
       color: bucket.isBreak ? 'slate' : CATEGORY_DEFAULT_COLORS[bucket.category] ?? 'sky',
       priority: bucket.priority,
@@ -364,11 +378,11 @@ export function detectRecurringScheduleConflicts(
 
     for (const inc of incomingForDay) {
       const iStart = parseTimeToMinutes(inc.startTime);
-      const iEnd = parseTimeToMinutes(inc.endTime);
+      const iEnd = getEffectiveEndMinutes(inc.startTime, inc.endTime, inc.endDayOffset);
 
       for (const ex of existingForDay) {
         const eStart = parseTimeToMinutes(ex.startTime);
-        const eEnd = parseTimeToMinutes(ex.endTime);
+        const eEnd = getEffectiveEndMinutes(ex.startTime, ex.endTime, ex.endDayOffset);
         const overlap = Math.min(iEnd, eEnd) - Math.max(iStart, eStart);
         if (overlap > 0) {
           conflicts.push({

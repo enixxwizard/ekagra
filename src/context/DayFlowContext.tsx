@@ -20,6 +20,7 @@ import {
   FocusSession,
   HabitItem,
   NavPage,
+  PdfImportBatchRecord,
   PdfSuggestedActivity,
   PriorityLevel,
   QuickNote,
@@ -32,6 +33,7 @@ import {
   ToastMessage,
 } from '../types/dayflow';
 import type {
+  CanonicalScheduleDocument,
   PdfAutoSyncCommitResult,
   PdfBreakPeriodItem,
   PdfDailyPlanItem,
@@ -66,6 +68,10 @@ import {
   sanitizeTime24,
   timeToMinutes,
 } from '../utils/pdfSchemaValidator';
+import {
+  buildImportCommitPayload,
+  type CanonicalImportMode,
+} from '../utils/capture/canonicalBridge';
 import type { StrictScheduleSession } from '../utils/strictScheduleValidator';
 import {
   detectRecurringScheduleConflicts,
@@ -166,6 +172,23 @@ export interface ConfirmSchedulePdfResult {
   activitiesAdded: number;
   duplicatesSkipped: number;
   conflictsCount: number;
+  error?: string;
+}
+
+export interface ConfirmCanonicalImportResult {
+  ok: boolean;
+  persisted: boolean;
+  batch: PdfImportBatchRecord | null;
+  activitiesAdded: number;
+  notesAdded: number;
+  error?: string;
+}
+
+export interface UndoImportBatchResult {
+  ok: boolean;
+  persisted: boolean;
+  removedActivities: number;
+  removedNotes: number;
   error?: string;
 }
 
@@ -278,6 +301,12 @@ interface DayFlowContextValue {
     sourceFile: string,
     sessions: StrictScheduleSession[]
   ) => Promise<ConfirmSchedulePdfResult>;
+  confirmCanonicalScheduleImport: (
+    doc: CanonicalScheduleDocument,
+    mode?: CanonicalImportMode,
+    existingBatch?: PdfImportBatchRecord | null
+  ) => Promise<ConfirmCanonicalImportResult>;
+  undoPdfImportBatch: (batchId: string) => Promise<UndoImportBatchResult>;
   syncStructuredPdfPlan: (
     plan: StructuredPdfPlan
   ) => Promise<{ commit: PdfAutoSyncCommitResult; reviewPlan: StructuredPdfPlan }>;
@@ -2369,6 +2398,189 @@ export const DayFlowProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [authStatus, user, reminderScopeKey]
   );
 
+  const confirmCanonicalScheduleImport = useCallback(
+    async (
+      doc: CanonicalScheduleDocument,
+      mode: CanonicalImportMode = 'new',
+      existingBatch: PdfImportBatchRecord | null = null
+    ): Promise<ConfirmCanonicalImportResult> => {
+      if (!doc.canConfirmImport || doc.validationState === 'invalid') {
+        return {
+          ok: false,
+          persisted: false,
+          batch: null,
+          activitiesAdded: 0,
+          notesAdded: 0,
+          error:
+            doc.issues.find((i) => i.severity === 'error')?.message ??
+            'Schedule must pass validation and have a valid date mapping before importing.',
+        };
+      }
+
+      const currentState = stateRef.current;
+      const commitPlan = buildImportCommitPayload(doc, {
+        mode,
+        existingBatch,
+        existingActivities: currentState.activities,
+      });
+
+      const removeActSet = new Set(commitPlan.activityIdsToRemove);
+      const removeNoteSet = new Set(commitPlan.noteIdsToRemove);
+      const removeFpSet = new Set(existingBatch?.fingerprints ?? []);
+
+      const nextActivities = [
+        ...currentState.activities.filter((a) => !removeActSet.has(a.id)),
+        ...commitPlan.activitiesToAdd,
+      ];
+      const nextNotes = [
+        ...commitPlan.notesToAdd,
+        ...currentState.notes.filter((n) => !removeNoteSet.has(n.id)),
+      ];
+      const nextTasks = [...commitPlan.tasksToAdd, ...currentState.tasks];
+
+      const fpSet = new Set(
+        currentState.importedFingerprints.filter((fp) => !removeFpSet.has(fp))
+      );
+      for (const fp of commitPlan.fingerprintsToAdd) {
+        fpSet.add(fp);
+      }
+
+      const priorBatches = (currentState.importBatches ?? []).filter(
+        (b) => !(mode === 'replace_existing' && existingBatch && b.id === existingBatch.id)
+      );
+      const nextBatches = [commitPlan.batchRecord, ...priorBatches].slice(0, 50);
+
+      const nextState: DayFlowState = {
+        ...currentState,
+        activities: nextActivities,
+        notes: nextNotes,
+        tasks: nextTasks,
+        importedFingerprints: Array.from(fpSet),
+        importBatches: nextBatches,
+      };
+
+      try {
+        if (authStatus === 'authenticated' && user) {
+          if (!cloudSchemaReadyRef.current) {
+            throw new Error(
+              'Cloud database tables are not ready yet. Check your Supabase connection before importing.'
+            );
+          }
+          await supabaseDayFlowRepository.saveForUser(user.id, nextState);
+        } else {
+          await hybridLocalRepository.saveAsync(nextState);
+          isApplyingRemoteSyncRef.current = true;
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          persisted: false,
+          batch: null,
+          activitiesAdded: 0,
+          notesAdded: 0,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Could not save imported schedule batch to storage.',
+        };
+      }
+
+      setState(nextState);
+      const touchedIds = [
+        ...commitPlan.activityIdsToRemove,
+        ...commitPlan.activitiesToAdd.map((a) => a.id),
+      ];
+      if (touchedIds.length > 0) {
+        clearReminderKeysForActivityIds(reminderScopeKey, touchedIds);
+      }
+
+      return {
+        ok: true,
+        persisted: true,
+        batch: commitPlan.batchRecord,
+        activitiesAdded: commitPlan.activitiesToAdd.length,
+        notesAdded: commitPlan.notesToAdd.length,
+      };
+    },
+    [authStatus, user, reminderScopeKey]
+  );
+
+  const undoPdfImportBatch = useCallback(
+    async (batchId: string): Promise<UndoImportBatchResult> => {
+      const currentState = stateRef.current;
+      const targetBatch = (currentState.importBatches ?? []).find(
+        (b) => b.id === batchId
+      );
+      if (!targetBatch) {
+        return {
+          ok: false,
+          persisted: false,
+          removedActivities: 0,
+          removedNotes: 0,
+          error: 'Import batch was not found.',
+        };
+      }
+
+      const actSet = new Set(targetBatch.activityIds);
+      const noteSet = new Set(targetBatch.noteIds);
+      const taskSet = new Set(targetBatch.taskIds);
+      const fpSet = new Set(targetBatch.fingerprints);
+
+      const nextActivities = currentState.activities.filter(
+        (a) => a.importBatchId !== batchId && !actSet.has(a.id)
+      );
+      const removedActivities = currentState.activities.length - nextActivities.length;
+      const nextNotes = currentState.notes.filter((n) => !noteSet.has(n.id));
+      const removedNotes = currentState.notes.length - nextNotes.length;
+      const nextTasks = currentState.tasks.filter((t) => !taskSet.has(t.id));
+
+      const nextState: DayFlowState = {
+        ...currentState,
+        activities: nextActivities,
+        notes: nextNotes,
+        tasks: nextTasks,
+        importedFingerprints: currentState.importedFingerprints.filter((fp) => !fpSet.has(fp)),
+        importBatches: (currentState.importBatches ?? []).filter((b) => b.id !== batchId),
+      };
+
+      try {
+        if (authStatus === 'authenticated' && user) {
+          if (!cloudSchemaReadyRef.current) {
+            throw new Error('Cloud database tables are not ready yet.');
+          }
+          await supabaseDayFlowRepository.saveForUser(user.id, nextState);
+        } else {
+          await hybridLocalRepository.saveAsync(nextState);
+          isApplyingRemoteSyncRef.current = true;
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          persisted: false,
+          removedActivities: 0,
+          removedNotes: 0,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Could not undo imported batch in storage.',
+        };
+      }
+
+      setState(nextState);
+      if (targetBatch.activityIds.length > 0) {
+        clearReminderKeysForActivityIds(reminderScopeKey, targetBatch.activityIds);
+      }
+
+      return {
+        ok: true,
+        persisted: true,
+        removedActivities,
+        removedNotes,
+      };
+    },
+    [authStatus, user, reminderScopeKey]
+  );
+
   // Settings & Persistence
   const updateSettings = useCallback(
     (patch: Partial<AppSettings>) => {
@@ -2503,6 +2715,8 @@ export const DayFlowProvider: React.FC<{ children: React.ReactNode }> = ({ child
     importPdfActivities,
     importStructuredPdfPlan,
     confirmSchedulePdfSessions,
+    confirmCanonicalScheduleImport,
+    undoPdfImportBatch,
     syncStructuredPdfPlan,
     pendingPdfPickerOpen,
     consumePendingPdfPickerOpen,

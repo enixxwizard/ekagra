@@ -1,4 +1,9 @@
-import type { ActiveTimerState, AppSettings, DayFlowState } from '../../types/dayflow';
+import type {
+  ActiveTimerState,
+  AppSettings,
+  DayFlowState,
+  PdfImportBatchRecord,
+} from '../../types/dayflow';
 import type { EkuChatMessage, EkuResourceItem } from '../../types/eku';
 import type { LibraryResource } from '../../types/library';
 import type { StoredReminderState } from '../../types/reminder';
@@ -11,6 +16,7 @@ export interface WorkspaceMetaRecord {
   settings: AppSettings;
   activeTimer: ActiveTimerState;
   importedFingerprints: string[];
+  importBatches?: PdfImportBatchRecord[];
   updatedAt: string;
 }
 

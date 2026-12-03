@@ -66,14 +66,32 @@ export function minutesToTime24(totalMinutes: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
-export function formatTimeDisplay(time24: string, timeFormat: TimeFormat): string {
+export function getEffectiveEndMinutes(
+  startTime: string,
+  endTime: string,
+  endDayOffset?: 0 | 1
+): number {
+  const start = parseTimeToMinutes(startTime);
+  const rawEnd = parseTimeToMinutes(endTime);
+  if (endDayOffset === 1 || (rawEnd <= start && endTime === '00:00' && start > 0)) {
+    return 24 * 60 + rawEnd;
+  }
+  return rawEnd;
+}
+
+export function formatTimeDisplay(
+  time24: string,
+  timeFormat: TimeFormat,
+  options?: { isEndOfDayMidnight?: boolean }
+): string {
   const total = parseTimeToMinutes(time24);
   const h = Math.floor(total / 60);
   const m = total % 60;
   if (timeFormat === '24h') {
+    if (options?.isEndOfDayMidnight && h === 0 && m === 0) return '24:00';
     return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
   }
-  const period = h >= 12 ? 'PM' : 'AM';
+  const period = h >= 12 && h < 24 ? 'PM' : 'AM';
   const h12 = h % 12 === 0 ? 12 : h % 12;
   return `${h12}:${String(m).padStart(2, '0')} ${period}`;
 }
@@ -82,14 +100,18 @@ export function formatHourLabel(hour24: number, timeFormat: TimeFormat): string 
   if (timeFormat === '24h') {
     return `${String(hour24).padStart(2, '0')}:00`;
   }
-  const period = hour24 >= 12 ? 'PM' : 'AM';
+  const period = hour24 >= 12 && hour24 < 24 ? 'PM' : 'AM';
   const h12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
   return `${h12} ${period}`;
 }
 
-export function getActivityDurationMinutes(startTime: string, endTime: string): number {
+export function getActivityDurationMinutes(
+  startTime: string,
+  endTime: string,
+  endDayOffset?: 0 | 1
+): number {
   const start = parseTimeToMinutes(startTime);
-  const end = parseTimeToMinutes(endTime);
+  const end = getEffectiveEndMinutes(startTime, endTime, endDayOffset);
   return Math.max(0, end - start);
 }
 

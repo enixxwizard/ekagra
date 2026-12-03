@@ -68,6 +68,7 @@ export interface ScheduleActivity {
   date: string; // YYYY-MM-DD (start date for recurring)
   startTime: string; // HH:mm (24h)
   endTime: string; // HH:mm (24h)
+  endDayOffset?: 0 | 1; // 1 when session crosses/ends at midnight next day (e.g. 21:00–00:00)
   category: ActivityCategory;
   color: ActivityColor;
   priority: PriorityLevel;
@@ -78,6 +79,7 @@ export interface ScheduleActivity {
   occurrenceOverrides?: Record<string, ActivityOverride>;
   monthlyPhaseOverrides?: MonthlyPhaseOverride[];
   isOptional?: boolean;
+  importBatchId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -90,6 +92,7 @@ export interface ResolvedActivity {
   description: string;
   startTime: string; // HH:mm
   endTime: string; // HH:mm
+  endDayOffset?: 0 | 1;
   category: ActivityCategory;
   color: ActivityColor;
   priority: PriorityLevel;
@@ -99,6 +102,7 @@ export interface ResolvedActivity {
   recurrence: RecurrenceRule;
   hasOverride: boolean;
   isOptional?: boolean;
+  importBatchId?: string | null;
 }
 
 export interface TaskItem {
@@ -231,6 +235,24 @@ export interface AppSettings {
   ekuMuted?: boolean;
 }
 
+export interface PdfImportBatchRecord {
+  id: string;
+  fileName: string;
+  documentHash: string;
+  scheduleType: string;
+  importedAt: string;
+  startDate: string | null;
+  endDate: string | null;
+  sessionsCount: number;
+  weeksCount: number;
+  totalHours: number;
+  activityIds: string[];
+  taskIds: string[];
+  noteIds: string[];
+  fingerprints: string[];
+  mode: 'replace' | 'copy' | 'new' | 'merge';
+}
+
 export interface DayFlowState {
   version: number;
   tasks: TaskItem[];
@@ -242,6 +264,7 @@ export interface DayFlowState {
   notes: QuickNote[];
   quotations: StudyQuotation[];
   importedFingerprints: string[];
+  importBatches?: PdfImportBatchRecord[];
   settings: AppSettings;
 }
 

@@ -11,8 +11,10 @@ import {
   classifyGeminiHttpError,
   enhanceScheduleWithBrain,
   getAiBrainStatus,
+  getAiRuntimeTelemetry,
   verifyGeminiModelConnection,
 } from './server/aiBrain';
+import { discoverAvailableFreeTierModels } from './server/ai/modelDiscovery';
 
 dotenv.config();
 const localEnvPath = path.resolve(process.cwd(), '.env.local');
@@ -71,6 +73,9 @@ interface AnalyzePdfBody {
   referenceDate?: unknown;
   pages?: unknown;
   pageImages?: unknown;
+  globalRulesContext?: unknown;
+  batchIndex?: unknown;
+  totalBatches?: unknown;
 }
 
 async function startServer() {
@@ -82,11 +87,15 @@ async function startServer() {
     const searchCfg = getSearchApiConfig();
     const aiBrain = getAiBrainStatus();
     const shouldVerify = req.query.verify === '1' || req.query.verify === 'true';
-    const verification = shouldVerify ? await verifyGeminiModelConnection() : undefined;
+    const forceRefresh = req.query.refresh === '1' || req.query.force === '1';
+    const verification = shouldVerify
+      ? await verifyGeminiModelConnection(forceRefresh)
+      : undefined;
     res.json({
       ok: true,
       geminiConfigured: aiBrain.geminiConfigured,
       aiBrain,
+      aiTelemetry: getAiRuntimeTelemetry(),
       ...(verification ? { geminiVerification: verification } : {}),
       searchConfigured: Boolean(
         searchCfg.tavilyKey ||
@@ -94,6 +103,8 @@ async function startServer() {
           searchCfg.youtubeKey ||
           searchCfg.geminiSearchAvailable
       ),
+      tavilyConfigured: Boolean(searchCfg.tavilyKey),
+      tavilyMisnamedViteKey: searchCfg.tavilyMisnamedViteKey,
     });
   });
 
@@ -104,7 +115,7 @@ async function startServer() {
       return;
     }
 
-    const rate = checkAiRateLimit(auth.scopeId, req.ip, 'pdf', 15, 60_000);
+    const rate = checkAiRateLimit(auth.scopeId, req.ip, 'pdf', 25, 60_000);
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSeconds));
       res.status(429).json({
@@ -191,6 +202,19 @@ async function startServer() {
         ? body.documentHash.trim().slice(0, 64)
         : computeDocumentHash(fileName, pages);
 
+    const globalRulesContext =
+      typeof body.globalRulesContext === 'string' && body.globalRulesContext.trim()
+        ? body.globalRulesContext.trim().slice(0, 3000)
+        : undefined;
+    const batchIndex =
+      typeof body.batchIndex === 'number' && Number.isInteger(body.batchIndex) && body.batchIndex >= 0
+        ? body.batchIndex
+        : undefined;
+    const totalBatches =
+      typeof body.totalBatches === 'number' && Number.isInteger(body.totalBatches) && body.totalBatches >= 1
+        ? body.totalBatches
+        : undefined;
+
     try {
       const validated = await analyzeSchedulePdfWithBrain({
         fileName,
@@ -198,6 +222,9 @@ async function startServer() {
         referenceDate,
         pages,
         pageImages,
+        globalRulesContext,
+        batchIndex,
+        totalBatches,
       });
       res.json(validated);
     } catch (err) {
@@ -630,6 +657,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Ekagra server listening on http://0.0.0.0:${PORT}`);
+    void discoverAvailableFreeTierModels().catch(() => undefined);
   });
 }
 

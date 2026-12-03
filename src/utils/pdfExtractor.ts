@@ -386,58 +386,18 @@ export function buildPageRowsAndTables(
 }
 
 export async function extractPdfPages(file: File): Promise<PdfTextExtractionResult> {
-  const loadingTask = pdfjsLib.getDocument({
-    range: createLazyPdfRangeTransport(file.size, createFileRangeReader(file)),
-    rangeChunkSize: 131072,
-    disableAutoFetch: file.size > 16 * 1024 * 1024,
-    disableStream: false,
-    useSystemFonts: true,
-  });
-
-  const pdf = await loadingTask.promise;
-  const maxPages = Math.min(pdf.numPages, 60);
-  const pages: ExtractedPdfPage[] = [];
-  let totalNonWhitespace = 0;
-  let detectedTableCount = 0;
-
-  for (let p = 1; p <= maxPages; p++) {
-    const page = await pdf.getPage(p);
-    const content = await page.getTextContent();
-    const rawItems = content.items.filter(
-      (item): item is Extract<(typeof content.items)[number], { str: string }> => 'str' in item
-    );
-
-    const { plainText, layoutText, tables } = buildPageRowsAndTables(rawItems, p);
-    totalNonWhitespace += plainText.replace(/\s+/g, '').length;
-    detectedTableCount += tables.length;
-
-    pages.push({
-      pageNumber: p,
-      text: plainText,
-      layoutText,
-      tables,
-    });
-  }
-
-  const avgPerPage = maxPages > 0 ? totalNonWhitespace / maxPages : 0;
-  const isScannedOrEmpty = totalNonWhitespace < 30 || (maxPages >= 2 && avgPerPage < 12);
-  const hasComplexTables =
-    detectedTableCount > 0 || pages.some((p) => (p.layoutText.match(/\|/g) ?? []).length >= 6);
-  const totalPagesNum = pdf.numPages;
-  await loadingTask.destroy().catch(() => undefined);
-
+  const { extractPdfDocument } = await import('./capture/layoutExtractor');
+  const extracted = await extractPdfDocument(file, { maxPages: 250 });
   return {
-    fileName: file.name,
-    fileSize: file.size,
-    documentHash: computeDocumentHash(file.name, pages, file.size),
-    pageCount: totalPagesNum,
-    pages,
-    totalCharacters: totalNonWhitespace,
-    hasComplexTables,
-    isScannedOrEmpty,
-    scannedReason: isScannedOrEmpty
-      ? 'No selectable text was found in this PDF. It appears to be a scanned or image-based document—use Gemini multimodal analysis to read it directly, or convert with OCR.'
-      : undefined,
+    fileName: extracted.fileName,
+    fileSize: extracted.fileSize,
+    documentHash: extracted.documentHash,
+    pageCount: extracted.pageCount,
+    pages: extracted.pages,
+    totalCharacters: extracted.totalCharacters,
+    hasComplexTables: extracted.hasComplexTables,
+    isScannedOrEmpty: extracted.isScannedOrEmpty,
+    scannedReason: extracted.scannedReason,
   };
 }
 
